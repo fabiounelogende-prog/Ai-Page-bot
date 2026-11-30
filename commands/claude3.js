@@ -3,17 +3,61 @@ const axios = require('axios');
 // ====== Configuration ======
 const API_URL = 'https://xalman-apis.vercel.app/api/nova-ai';
 const CREATOR = 'Célestin Olua';
+const BOT_NAME = 'Lumin IA';
 const MAX_MESSAGE_LENGTH = 2000;   // limite d'un message Messenger
 const MAX_HISTORY_TURNS = 10;      // nombre d'échanges gardés en mémoire par utilisateur
 const MAX_HISTORY_CHARS = 2500;    // taille max de l'historique envoyé (l'URL doit rester courte)
 const MEMORY_TTL_MS = 24 * 60 * 60 * 1000; // la mémoire est oubliée après 24 h d'inactivité
 const MAX_USERS_IN_MEMORY = 500;
 
-const SYSTEM_PROMPT =
-  `Tu es l'assistant IA de cette page Messenger. Ton créateur est ${CREATOR}. ` +
-  `Si on te demande qui t'a créé, réponds toujours que c'est ${CREATOR}. ` +
-  `Réponds dans la langue de l'utilisateur, de façon claire et sympa, avec beaucoup d'emojis dans tes phrases. ` +
-  `Tiens compte de la conversation précédente.`;
+function buildSystemPrompt(user) {
+  const who = user?.fullName
+    ? `L'utilisateur qui te parle s'appelle ${user.fullName}. Appelle-le par son prénom (${user.firstName}) de façon naturelle, et si on te demande son nom, réponds avec ce nom. `
+    : '';
+
+  return (
+    `Tu t'appelles ${BOT_NAME}. Si on te demande ton nom ou qui tu es, réponds que tu es ${BOT_NAME}. ` +
+    `Ton créateur est ${CREATOR} : si on te demande qui t'a créé, réponds toujours que c'est ${CREATOR}. ` +
+    who +
+    `Réponds dans la langue de l'utilisateur, de façon claire et sympa, avec beaucoup d'emojis dans tes phrases. ` +
+    `Tiens compte de la conversation précédente.`
+  );
+}
+
+// ====== Noms des utilisateurs (profil Messenger, mis en cache) ======
+const nameCache = new Map(); // senderId -> { firstName, fullName, at }
+const NAME_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const NAME_RETRY_MS = 10 * 60 * 1000; // en cas d'échec, on réessaie après 10 min
+
+async function getUserName(senderId, pageAccessToken) {
+  const cached = nameCache.get(senderId);
+  if (cached) {
+    const ttl = cached.fullName ? NAME_TTL_MS : NAME_RETRY_MS;
+    if (Date.now() - cached.at < ttl) return cached;
+  }
+
+  if (nameCache.size > 1000) nameCache.clear();
+
+  try {
+    const { data } = await axios.get(`https://graph.facebook.com/v21.0/${senderId}`, {
+      params: { fields: 'first_name,last_name', access_token: pageAccessToken },
+      timeout: 8000
+    });
+    const firstName = data.first_name || '';
+    const fullName = [data.first_name, data.last_name].filter(Boolean).join(' ');
+    const entry = { firstName, fullName, at: Date.now() };
+    nameCache.set(senderId, entry);
+    return entry;
+  } catch (error) {
+    console.error(
+      'Nom utilisateur indisponible :',
+      error.response?.data?.error?.message || error.message
+    );
+    const entry = { firstName: '', fullName: '', at: Date.now() };
+    nameCache.set(senderId, entry);
+    return entry;
+  }
+}
 
 // ====== Mémoire (en RAM : perdue si Render redémarre) ======
 const memory = new Map(); // senderId -> { turns: [{ user, bot }], updatedAt }
@@ -42,7 +86,7 @@ function saveTurn(senderId, user, bot) {
   }
 }
 
-function buildPrompt(senderId, question) {
+function buildPrompt(senderId, question, user) {
   const turns = getMemory(senderId);
 
   // On garde les échanges les plus récents qui rentrent dans la limite
@@ -56,7 +100,7 @@ function buildPrompt(senderId, question) {
   }
 
   const history = lines.length ? `\n\nConversation précédente :\n${lines.join('\n')}` : '';
-  return `${SYSTEM_PROMPT}${history}\n\nNouveau message de l'utilisateur : ${question}\nAssistant :`;
+  return `${buildSystemPrompt(user)}${history}\n\nNouveau message de l'utilisateur : ${question}\nAssistant :`;
 }
 
 // ====== Police petites capitales ======
@@ -112,7 +156,8 @@ module.exports = {
     }
 
     try {
-      const prompt = buildPrompt(senderId, question);
+      const user = await getUserName(senderId, pageAccessToken);
+      const prompt = buildPrompt(senderId, question, user);
       const response = await axios.get(API_URL, {
         params: { prompt },
         timeout: 30000
