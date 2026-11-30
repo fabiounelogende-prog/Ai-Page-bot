@@ -20,6 +20,11 @@ async function sendMessage(senderId, message, pageAccessToken) {
     payload.message.attachment = message.attachment;
   }
 
+  // Répondre directement à un message précis (reply)
+  if (message.reply_to) {
+    payload.message.reply_to = message.reply_to;
+  }
+
   try {
     const { data } = await axios.post(
       'https://graph.facebook.com/v21.0/me/messages',
