@@ -1,13 +1,14 @@
-const request = require('request');
+const axios = require('axios');
 
-function sendMessage(senderId, message, pageAccessToken) {
+async function sendMessage(senderId, message, pageAccessToken) {
   if (!message || (!message.text && !message.attachment)) {
     console.error('Error: Message must provide valid text or attachment.');
-    return;
+    return null;
   }
 
   const payload = {
     recipient: { id: senderId },
+    messaging_type: 'RESPONSE',
     message: {}
   };
 
@@ -19,20 +20,24 @@ function sendMessage(senderId, message, pageAccessToken) {
     payload.message.attachment = message.attachment;
   }
 
-  request({
-    url: 'https://graph.facebook.com/v13.0/me/messages',
-    qs: { access_token: pageAccessToken },
-    method: 'POST',
-    json: payload,
-  }, (error, response, body) => {
-    if (error) {
-      console.error('Error sending message:', error);
-    } else if (response.body.error) {
-      console.error('Error response:', response.body.error);
-    } else {
-      console.log('Message sent successfully:', body);
-    }
-  });
+  try {
+    const { data } = await axios.post(
+      'https://graph.facebook.com/v21.0/me/messages',
+      payload,
+      {
+        params: { access_token: pageAccessToken },
+        timeout: 20000
+      }
+    );
+    console.log('Message sent successfully:', data);
+    return data;
+  } catch (error) {
+    console.error(
+      'Error sending message:',
+      error.response?.data?.error || error.message
+    );
+    return null;
+  }
 }
 
 module.exports = { sendMessage };
