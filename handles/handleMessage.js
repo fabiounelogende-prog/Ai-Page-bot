@@ -5,6 +5,13 @@ const { sendMessage } = require('./sendMessage');
 
 const commands = new Map();
 
+// Commandes autorisées. Mets [] pour autoriser toutes les commandes.
+const ALLOWED_COMMANDS = ['claude3', 'help'];
+
+// Mets 'claude3' pour que TOUS les messages (même sans écrire claude3) soient envoyés à l'IA.
+// Laisse null pour garder le fonctionnement normal (il faut écrire claude3 avant la question).
+const AUTO_REPLY_COMMAND = null;
+
 const commandsDir = path.join(__dirname, '..', 'commands');
 
 if (!fs.existsSync(commandsDir)) {
@@ -20,7 +27,10 @@ for (const file of commandFiles) {
     const command = require(path.join(commandsDir, file));
 
     if (command.name && typeof command.execute === 'function') {
-      commands.set(command.name.toLowerCase(), command);
+      const name = command.name.toLowerCase();
+      if (ALLOWED_COMMANDS.length === 0 || ALLOWED_COMMANDS.includes(name)) {
+        commands.set(name, command);
+      }
     } else {
       console.warn(`Commande ${file} ignorée : "name" ou "execute" manquant.`);
     }
@@ -87,9 +97,16 @@ async function handleMessage(event, pageAccessToken) {
   // Seul le nom de la commande est mis en minuscules, pas les arguments
   const parts = rawText.split(/\s+/);
   const commandName = parts.shift().toLowerCase();
-  const args = parts;
+  let args = parts;
 
-  const command = commands.get(commandName);
+  let command = commands.get(commandName);
+
+  // Mode réponse automatique : tout message va à la commande par défaut
+  if (!command && AUTO_REPLY_COMMAND) {
+    command = commands.get(AUTO_REPLY_COMMAND);
+    args = rawText.split(/\s+/);
+  }
+
   if (!command) return;
 
   try {
