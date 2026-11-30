@@ -4,60 +4,101 @@ const request = require('request');
 const { sendMessage } = require('./sendMessage');
 
 const commands = new Map();
-const commandFiles = fs.readdirSync(path.join(__dirname, '../commands')).filter(file => file.endsWith('.js'));
+
+const commandFiles = fs.readdirSync(
+path.join(__dirname, '../commands')
+).filter(file => file.endsWith('.js'));
+
 for (const file of commandFiles) {
-  const command = require(`../commands/${file}`);
-  commands.set(command.name, command);
+const command = require("../commands/${file}");
+if (command.name) {
+commands.set(command.name.toLowerCase(), command);
+}
 }
 
-// rui: add commands list
+// Configuration des commandes Messenger
 async function setupCommands(pageAccessToken) {
-  const commandsData = {
-    commands: [
-      {
-        locale: "default",
-        commands: Array.from(commands.values()).map(command => ({
-          name: command.name,
-          description: `${command.description} (by ${command.author})`
-        }))
-      }
-    ]
-  };
-
-  return new Promise((resolve, reject) => {
-    request({
-      uri: `https://graph.facebook.com/v21.0/me/messenger_profile`,
-      qs: { access_token: pageAccessToken },
-      method: 'POST',
-      json: commandsData
-    }, (error, response, body) => {
-      if (!error && response.statusCode === 200) {
-        console.log('Commands set successfully:', body);
-        resolve(body);
-      } else {
-        console.error('Error setting commands:', error || body.error);
-        reject(error || body.error);
-      }
-    });
-  });
+const commandsData = {
+commands: [
+{
+locale: 'default',
+commands: Array.from(commands.values()).map(command => ({
+name: command.name,
+description: "${command.description || ''} (by ${command.author || 'Bot'})"
+}))
+}
+]
 };
 
-async function handleMessage(event, pageAccessToken) {
-  const senderId = event.sender.id;
-  const messageText = event.message.text.toLowerCase();
+return new Promise((resolve, reject) => {
+request({
+uri: 'https://graph.facebook.com/v21.0/me/messenger_profile',
+qs: {
+access_token: pageAccessToken
+},
+method: 'POST',
+json: commandsData
+}, (error, response, body) => {
 
-  const args = messageText.split(' ');
-  const commandName = args.shift();
-
-  if (commands.has(commandName)) {
-    const command = commands.get(commandName);
-    try {
-      await command.execute(senderId, args, pageAccessToken, sendMessage);
-    } catch (error) {
-      console.error(`Error executing command ${commandName}:`, error);
-      sendMessage(senderId, { text: 'There was an error executing that command.' }, pageAccessToken);
-    }
+  if (error) {
+    console.error('Erreur réseau :', error.message);
+    return reject(error);
   }
+
+  if (response.statusCode === 200 && !body?.error) {
+    console.log('Commandes configurées avec succès !');
+    return resolve(body);
+  }
+
+  console.error('Erreur Meta complète :', JSON.stringify({
+    statusCode: response?.statusCode,
+    error: body?.error || null,
+    response: body
+  }, null, 2));
+
+  reject(body?.error || new Error('Échec de configuration des commandes'));
+});
+
+});
 }
 
-module.exports = { handleMessage, setupCommands };
+// Gestion des messages reçus
+async function handleMessage(event, pageAccessToken) {
+const senderId = event.sender.id;
+
+const messageText = (
+event.message?.text || ''
+).trim().toLowerCase();
+
+if (!messageText) return;
+
+const args = messageText.split(/\s+/);
+const commandName = args.shift();
+
+if (commands.has(commandName)) {
+const command = commands.get(commandName);
+
+try {
+  await command.execute(
+    senderId,
+    args,
+    pageAccessToken,
+    sendMessage
+  );
+} catch (error) {
+  console.error(`Erreur commande ${commandName} :`, error);
+
+  await sendMessage(
+    senderId,
+    { text: 'Une erreur est survenue lors de cette commande.' },
+    pageAccessToken
+  );
+}
+
+}
+}
+
+module.exports = {
+handleMessage,
+setupCommands
+};
