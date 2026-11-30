@@ -93,7 +93,7 @@ async function handleMessage(event, pageAccessToken) {
   if (!command) return;
 
   try {
-    await command.execute(senderId, args, pageAccessToken, sendMessage);
+    await command.execute(senderId, args, pageAccessToken, sendMessage, event);
   } catch (error) {
     console.error(`Erreur commande ${commandName} :`, error);
 
