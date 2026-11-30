@@ -10,7 +10,7 @@ const ALLOWED_COMMANDS = ['claude3', 'help'];
 
 // Mets 'claude3' pour que TOUS les messages (même sans écrire claude3) soient envoyés à l'IA.
 // Laisse null pour garder le fonctionnement normal (il faut écrire claude3 avant la question).
-const AUTO_REPLY_COMMAND = null;
+const AUTO_REPLY_COMMAND = 'claude3';
 
 const commandsDir = path.join(__dirname, '..', 'commands');
 
