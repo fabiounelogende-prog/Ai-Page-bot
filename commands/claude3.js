@@ -1,35 +1,77 @@
 const axios = require('axios');
 
-module.exports = {
-  name: 'claude3',
-  description: 'Ask a question to Claude-3 AI',
-  author: 'Deku (rest api)',
-  async execute(senderId, args, pageAccessToken, sendMessage) {
-    const prompt = args.join(' ');
+// ====== Configuration ======
+const API_URL = 'https://xalman-apis.vercel.app/api/nova-ai';
+const CREATOR = 'Célestin Olua';
+const MAX_MESSAGE_LENGTH = 2000;   // limite d'un message Messenger
+const MAX_HISTORY_TURNS = 10;      // nombre d'échanges gardés en mémoire par utilisateur
+const MAX_HISTORY_CHARS = 2500;    // taille max de l'historique envoyé (l'URL doit rester courte)
+const MEMORY_TTL_MS = 24 * 60 * 60 * 1000; // la mémoire est oubliée après 24 h d'inactivité
+const MAX_USERS_IN_MEMORY = 500;
 
-    try {
-      const apiUrl = `https://deku-rest-api-3ijr.onrender.com/api/claude-3?q=${encodeURIComponent(prompt)}`;
-      const response = await axios.get(apiUrl);
+const SYSTEM_PROMPT =
+  `Tu es l'assistant IA de cette page Messenger. Ton créateur est ${CREATOR}. ` +
+  `Si on te demande qui t'a créé, réponds toujours que c'est ${CREATOR}. ` +
+  `Réponds dans la langue de l'utilisateur, de façon claire et sympa, avec beaucoup d'emojis dans tes phrases. ` +
+  `Tiens compte de la conversation précédente.`;
 
-      // Extracting relevant data from the response
-      const { respond, author } = response.data;
+// ====== Mémoire (en RAM : perdue si Render redémarre) ======
+const memory = new Map(); // senderId -> { turns: [{ user, bot }], updatedAt }
 
-      // Split the response into chunks if it exceeds 2000 characters
-      const maxMessageLength = 2000;
-      if (respond.length > maxMessageLength) {
-        const chunks = splitMessageIntoChunks(respond, maxMessageLength);
-        chunks.forEach(chunk => {
-          sendMessage(senderId, { text: chunk }, pageAccessToken);
-        });
-      } else {
-        sendMessage(senderId, { text: respond }, pageAccessToken);
-      }
-    } catch (error) {
-      console.error('Error calling Claude-3 API:', error);
-      sendMessage(senderId, { text: 'Sorry, there was an error processing your request.' }, pageAccessToken);
-    }
+function getMemory(senderId) {
+  const entry = memory.get(senderId);
+  if (!entry) return [];
+  if (Date.now() - entry.updatedAt > MEMORY_TTL_MS) {
+    memory.delete(senderId);
+    return [];
   }
+  return entry.turns;
+}
+
+function saveTurn(senderId, user, bot) {
+  const turns = getMemory(senderId);
+  turns.push({ user, bot });
+  while (turns.length > MAX_HISTORY_TURNS) turns.shift();
+
+  memory.set(senderId, { turns, updatedAt: Date.now() });
+
+  // Évite que la mémoire grossisse sans fin
+  if (memory.size > MAX_USERS_IN_MEMORY) {
+    const oldest = [...memory.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt)[0];
+    if (oldest) memory.delete(oldest[0]);
+  }
+}
+
+function buildPrompt(senderId, question) {
+  const turns = getMemory(senderId);
+
+  // On garde les échanges les plus récents qui rentrent dans la limite
+  const lines = [];
+  let size = 0;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const block = `Utilisateur : ${turns[i].user}\nAssistant : ${turns[i].bot}`;
+    if (size + block.length > MAX_HISTORY_CHARS) break;
+    lines.unshift(block);
+    size += block.length;
+  }
+
+  const history = lines.length ? `\n\nConversation précédente :\n${lines.join('\n')}` : '';
+  return `${SYSTEM_PROMPT}${history}\n\nNouveau message de l'utilisateur : ${question}\nAssistant :`;
+}
+
+// ====== Police petites capitales ======
+const SMALL_CAPS = {
+  a: 'ᴀ', b: 'ʙ', c: 'ᴄ', d: 'ᴅ', e: 'ᴇ', f: 'ғ', g: 'ɢ', h: 'ʜ', i: 'ɪ',
+  j: 'ᴊ', k: 'ᴋ', l: 'ʟ', m: 'ᴍ', n: 'ɴ', o: 'ᴏ', p: 'ᴘ', q: 'ǫ', r: 'ʀ',
+  s: 'ꜱ', t: 'ᴛ', u: 'ᴜ', v: 'ᴠ', w: 'ᴡ', x: 'x', y: 'ʏ', z: 'ᴢ'
 };
+
+function toSmallCaps(text) {
+  // NFD sépare les accents (é = e + accent) pour les garder après la conversion
+  return text
+    .normalize('NFD')
+    .replace(/[a-zA-Z]/g, ch => SMALL_CAPS[ch.toLowerCase()] || ch);
+}
 
 function splitMessageIntoChunks(message, chunkSize) {
   const chunks = [];
@@ -38,3 +80,61 @@ function splitMessageIntoChunks(message, chunkSize) {
   }
   return chunks;
 }
+
+module.exports = {
+  name: 'claude3',
+  description: 'Pose une question à l\'IA 🤖',
+  author: 'Célestin',
+  async execute(senderId, args, pageAccessToken, sendMessage, event) {
+    const question = args.join(' ').trim();
+    const replyTo = event?.message?.mid ? { mid: event.message.mid } : null;
+
+    // Envoie un texte en « reply » au message de l'utilisateur (sans reply si Meta refuse)
+    const reply = async (text, withReply = true) => {
+      const message = { text: toSmallCaps(text) };
+      if (withReply && replyTo) {
+        const sent = await sendMessage(senderId, { ...message, reply_to: replyTo }, pageAccessToken);
+        if (sent) return sent;
+      }
+      return sendMessage(senderId, message, pageAccessToken);
+    };
+
+    if (!question) {
+      await reply('👋 Pose ta question après la commande. Exemple : claude3 salut ! 😊');
+      return;
+    }
+
+    // Réinitialiser la mémoire
+    if (['reset', 'clear', 'effacer'].includes(question.toLowerCase())) {
+      memory.delete(senderId);
+      await reply('🧹 Mémoire effacée ! On repart de zéro ✨');
+      return;
+    }
+
+    try {
+      const prompt = buildPrompt(senderId, question);
+      const response = await axios.get(API_URL, {
+        params: { prompt },
+        timeout: 30000
+      });
+
+      const text = response.data?.result?.text;
+
+      if (typeof text !== 'string' || !text.trim()) {
+        throw new Error('Réponse inattendue de l\'API');
+      }
+
+      const answer = text.trim();
+      saveTurn(senderId, question, answer);
+
+      // Le premier morceau est envoyé en reply, les suivants à la suite et dans l'ordre
+      const chunks = splitMessageIntoChunks(answer, MAX_MESSAGE_LENGTH);
+      for (let i = 0; i < chunks.length; i++) {
+        await reply(chunks[i], i === 0);
+      }
+    } catch (error) {
+      console.error('Erreur API Nova AI :', error.message);
+      await reply('😅 Oups, une erreur est survenue. Réessaie dans un instant ! 🙏');
+    }
+  }
+};
