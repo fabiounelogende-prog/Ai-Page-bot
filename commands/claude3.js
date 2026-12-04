@@ -3,38 +3,87 @@ const path = require('path');
 const axios = require('axios');
 
 // ============================================================
-//  LUMIN IA : tout est dans ce fichier
-//  (IA, mémoire, noms, vision, image, voix, Pinterest, carte)
+//  LUMIN IA v2 : tout est dans ce fichier
+//  (IA, mémoire, noms, vision, image, VOIX, écoute des vocaux,
+//   chanson, anime, Pinterest, vraie carte)
+//  Variables Render conseillées : POLLI_KEY (clé gratuite sur enter.pollinations.ai),
+//  ADMIN_IDS (ids Messenger séparés par des virgules)
 // ============================================================
 
+// ===================== CONFIG =====================
+const GPT_URL = 'https://xalman-apis.vercel.app/api/gpt-5-mini';
+const NOVA_URL = 'https://xalman-apis.vercel.app/api/nova-ai';
+const ANIME_URL = 'https://xalman-apis.vercel.app/api/animesearch';
+const SONG_URL = 'https://xalman-apis.vercel.app/api/ai-song';
+const PINTEREST_API = 'https://zetbot-page.onrender.com/api/pinterest';
+
+// Pollinations : nouvelle API unifiée (gen.pollinations.ai), l'ancienne sert de secours
+const GEN = 'https://gen.pollinations.ai';
+const POLLI_TEXT_LEGACY = 'https://text.pollinations.ai/openai';
+const POLLI_IMAGE_LEGACY = 'https://image.pollinations.ai/prompt';
+const POLLI_KEY = process.env.POLLI_KEY || process.env.POLLI_TOKEN || process.env.POLLINATIONS_API_KEY || '';
+const POLLI_MODEL = process.env.POLLI_MODEL || 'openai';
+const POLLI_STT_MODEL = process.env.POLLI_STT_MODEL || 'whisper-large-v3';
+const VOICE = process.env.LUMIN_VOICE || 'nova'; // alloy, echo, fable, onyx, nova, shimmer
+
+const SONG_DEFAULT_SECONDS = 30; // 5 à 120
+const BOT_NAME = 'Lumin IA';
+const CREATOR = 'Célestin Olua';
+const CREATOR_BIO = [
+  `${CREATOR} 🇨🇩 est le créateur de ${BOT_NAME}.`
+  // Ajoute ici d'autres infos vraies, une par ligne.
+].join(' ');
+
+const ADMIN_IDS = (process.env.ADMIN_IDS || '').split(',').map(id => id.trim()).filter(Boolean);
+
+const USE_LOCAL_HISTORY = true;
+const MAX_HISTORY_CHARS = 1500;
+const FLAT_HISTORY_CHARS = 700; // les moteurs GET ont une URL limitée
+const MAX_REPLY_CHARS = 1800;
+const PIN_TTL_MS = 15 * 60 * 1000;
+const IMAGE_TTL_MS = 10 * 60 * 1000;
+const NAME_RETRY_MS = 10 * 60 * 1000;
+
+const WELCOME = [
+  '✨ Lumin IA : une nouvelle ère commence ! ✨',
+  '',
+  '🎨 imagine [idée] : je crée une image',
+  '🎵 chanson [idée] : je compose une musique (ex : chanson 45 rumba joyeuse)',
+  '🎙️ say [texte] : je te parle en vocal',
+  '🔊 voix on / voix off : je réponds toujours en vocal. Envoie-moi aussi un vocal, je l’écoute !',
+  '📌 pin [mot] : catalogue Pinterest',
+  '🗺️ map [lieu] : vraie carte',
+  '🎌 anime [nom] : fiche d’un anime',
+  '👁️ envoie une image : je la décris',
+  '🧠 pose-moi n’importe quelle question',
+  '🧹 reset : j’efface la mémoire',
+  '',
+  '⚡ Imaginez sans limites. Créez sans frontières. 🚀'
+].join('\n');
+
 // ===================== TEXTE =====================
-// ====== Police petites capitales ======
 const SMALL_CAPS = {
   a: 'ᴀ', b: 'ʙ', c: 'ᴄ', d: 'ᴅ', e: 'ᴇ', f: 'ғ', g: 'ɢ', h: 'ʜ', i: 'ɪ',
   j: 'ᴊ', k: 'ᴋ', l: 'ʟ', m: 'ᴍ', n: 'ɴ', o: 'ᴏ', p: 'ᴘ', q: 'ǫ', r: 'ʀ',
   s: 'ꜱ', t: 'ᴛ', u: 'ᴜ', v: 'ᴠ', w: 'ᴡ', x: 'x', y: 'ʏ', z: 'ᴢ'
 };
 
-// Les liens ne sont pas convertis (sinon ils ne fonctionneraient plus)
 function toSmallCaps(text) {
   return String(text)
     .split(/(https?:\/\/\S+)/g)
     .map((part, i) =>
       i % 2 === 1
         ? part
-        : part.normalize('NFD').replace(/[a-zA-Z]/g, ch => SMALL_CAPS[ch.toLowerCase()] || ch)
+        : part.normalize('NFD').replace(/[a-zA-Z]/g, ch => SMALL_CAPS[ch.toLowerCase()] || ch).normalize('NFC')
     )
     .join('');
 }
 
-// Découpe un long texte en messages (limite Messenger : 2000 caractères)
 function splitText(text, max = 1800) {
   const src = String(text || '');
   if (src.length <= max) return [src];
-
   const parts = [];
   let cur = '';
-
   for (const line of src.split('\n')) {
     if ((cur + '\n' + line).length > max) {
       if (cur.trim()) parts.push(cur.trim());
@@ -47,12 +96,10 @@ function splitText(text, max = 1800) {
       cur += (cur ? '\n' : '') + line;
     }
   }
-
   if (cur.trim()) parts.push(cur.trim());
   return parts.length ? parts : [src.slice(0, max)];
 }
 
-// Messenger n'affiche pas le markdown : on le retire
 function cleanMarkdown(text) {
   return String(text || '')
     .replace(/^#{1,6}\s*/gm, '')
@@ -63,12 +110,21 @@ function cleanMarkdown(text) {
     .trim();
 }
 
+// Texte prêt à être lu à voix haute (sans emojis, liens ni symboles)
+function cleanForSpeech(text) {
+  return cleanMarkdown(text)
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/[\u{1F000}-\u{1FFFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE0F}\u{200D}]/gu, '')
+    .replace(/[*_~#>|]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 900);
+}
+
 // ===================== MÉMOIRE =====================
-// Fichier de mémoire. Attention : sur l'offre gratuite de Render, le disque est
-// effacé à chaque redéploiement / redémarrage.
+// Sur l'offre gratuite de Render, le disque est effacé à chaque redéploiement.
 const DB_FILE = path.join(__dirname, '..', 'data', 'lumin_memory.json');
-const MEMORY_DAYS = 30;
-const MEMORY_MS = MEMORY_DAYS * 24 * 60 * 60 * 1000;
+const MEMORY_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_HISTORY = 200;
 
 function load() {
@@ -84,7 +140,6 @@ function load() {
 const db = load();
 let timer = null;
 
-// Sauvegarde différée pour ne pas écrire le fichier à chaque message
 function save() {
   clearTimeout(timer);
   timer = setTimeout(() => {
@@ -94,20 +149,15 @@ function save() {
     } catch (error) {
       console.error('Sauvegarde mémoire impossible :', error.message);
     }
-  }, 500);
+  }, 400);
 }
 
 function getUser(id) {
   if (!db[id]) {
     db[id] = {
-      name: null,        // nom complet du profil Messenger
-      firstName: null,   // prénom du profil Messenger
-      customName: null,  // nom donné par l'utilisateur ("je m'appelle ...")
-      epoch: 0,          // change à chaque reset (nouvelle conversation côté API)
-      messages: 0,
-      history: [],
-      firstSeen: Date.now(),
-      lastSeen: Date.now()
+      name: null, firstName: null, customName: null,
+      epoch: 0, messages: 0, history: [], voice: false,
+      firstSeen: Date.now(), lastSeen: Date.now()
     };
   }
   if (!Array.isArray(db[id].history)) db[id].history = [];
@@ -117,7 +167,6 @@ function getUser(id) {
 function addHistory(id, sender, text) {
   const user = getUser(id);
   const now = Date.now();
-
   user.history.push({ sender, text: String(text).slice(0, 1500), time: now });
   user.history = user.history.filter(h => now - h.time <= MEMORY_MS).slice(-MAX_HISTORY);
   if (sender === 'user') user.messages++;
@@ -133,25 +182,20 @@ function clearHistory(id) {
 }
 const store = { getUser, addHistory, clearHistory, save };
 
-// ===================== MÉDIAS (image, voix, vision) =====================
-// ====== API Pollinations (image + vision), comme dans NEO ======
-const POLLI_TEXT = 'https://text.pollinations.ai/openai';
-const POLLI_IMAGE = 'https://image.pollinations.ai/prompt';
-
-// Token optionnel (gratuit sur auth.pollinations.ai) : limite de requêtes plus souple
-const POLLI_TOKEN = process.env.POLLI_TOKEN || '';
-const polliHeaders = () => (POLLI_TOKEN ? { Authorization: `Bearer ${POLLI_TOKEN}` } : {});
-
+// ===================== MÉDIAS =====================
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const polliHeaders = () => (POLLI_KEY ? { Authorization: `Bearer ${POLLI_KEY}` } : {});
+const keyParam = () => (POLLI_KEY ? `&key=${encodeURIComponent(POLLI_KEY)}` : '');
 
-// Réessaie si Pollinations répond 429 (trop de requêtes)
+// Réessaie sur 429 (trop de requêtes) et sur les erreurs serveur 5xx
 async function withRetry(fn, tries = 3) {
   for (let i = 0; i < tries; i++) {
     try {
       return await fn();
     } catch (error) {
-      if (error.response?.status === 429 && i < tries - 1) {
-        await sleep(16000);
+      const status = error.response?.status;
+      if (i < tries - 1 && (status === 429 || status >= 500)) {
+        await sleep(status === 429 ? 10000 : 2500);
         continue;
       }
       throw error;
@@ -159,7 +203,6 @@ async function withRetry(fn, tries = 3) {
   }
 }
 
-// Télécharge un fichier en mémoire
 async function downloadBuffer(url, timeout = 30000) {
   const res = await axios.get(url, {
     responseType: 'arraybuffer',
@@ -172,86 +215,190 @@ async function downloadBuffer(url, timeout = 30000) {
   };
 }
 
-// 🎨 Génération d'image
+// 🎨 Image : API unifiée, puis variantes, puis ancienne API
 async function generateImage(prompt) {
-  const clean = String(prompt).slice(0, 600);
-  const url =
-    `${POLLI_IMAGE}/${encodeURIComponent(clean)}` +
-    `?model=flux&width=1024&height=1024&nologo=true&seed=${Math.floor(Math.random() * 1e6)}`;
+  const enc = encodeURIComponent(String(prompt).slice(0, 600));
+  const seed = Math.floor(Math.random() * 1e6);
+  const attempts = [
+    { url: `${GEN}/image/${enc}?model=flux&width=1024&height=1024&nologo=true&seed=${seed}${keyParam()}`, auth: true },
+    { url: `${GEN}/image/${enc}?width=1024&height=1024&seed=${seed}${keyParam()}`, auth: true },
+    { url: `${POLLI_IMAGE_LEGACY}/${enc}?model=flux&width=1024&height=1024&nologo=true&seed=${seed}`, auth: false }
+  ];
 
-  const res = await withRetry(() =>
-    axios.get(url, { responseType: 'arraybuffer', timeout: 120000, headers: polliHeaders() })
-  );
-
-  const mime = String(res.headers['content-type'] || '');
-  if (!mime.startsWith('image')) {
-    throw new Error('L\'API n\'a pas renvoyé d\'image.');
+  let last;
+  for (const a of attempts) {
+    try {
+      const res = await withRetry(
+        () => axios.get(a.url, { responseType: 'arraybuffer', timeout: 120000, headers: a.auth ? polliHeaders() : {} }),
+        2
+      );
+      const mime = String(res.headers['content-type'] || '').split(';')[0];
+      if (!mime.startsWith('image')) throw new Error('Pas une image');
+      return { buffer: Buffer.from(res.data), mime };
+    } catch (error) {
+      last = error;
+      console.error('Image en échec :', error.response?.status || error.message);
+    }
   }
-
-  return { buffer: Buffer.from(res.data), mime: mime.split(';')[0] };
+  throw last || new Error('Génération impossible');
 }
 
-// 🗺️ Carte (image générée)
-function getMapImage(location) {
-  return generateImage(
-    `A detailed realistic geographic map showing the location of ${location}, satellite view with pin marker`
-  );
-}
-
-// 🔊 Voix (Google TTS, 200 caractères maximum)
-async function textToSpeech(text) {
-  let googleTTS;
+// 🗺️ Vraie carte : géocodage OpenStreetMap + image statique (secours : image IA)
+async function getMapImage(location) {
   try {
-    googleTTS = require('google-tts-api');
-  } catch {
-    throw new Error('Le module google-tts-api n\'est pas installé.');
+    const geo = await axios.get('https://nominatim.openstreetmap.org/search', {
+      params: { q: location, format: 'json', limit: 1 },
+      headers: { 'User-Agent': 'LuminBot/2.0' },
+      timeout: 15000
+    });
+    const p = geo.data?.[0];
+    if (!p) throw new Error('Lieu introuvable');
+
+    const lat = Number(p.lat).toFixed(5);
+    const lon = Number(p.lon).toFixed(5);
+    const link = `https://www.google.com/maps/search/?api=1&query=${lat},${lon}`;
+    const name = String(p.display_name || location).slice(0, 200);
+
+    const urls = [
+      `https://staticmap.openstreetmap.de/staticmap.php?center=${lat},${lon}&zoom=13&size=800x600&markers=${lat},${lon},red-pushpin`
+    ];
+    for (const url of urls) {
+      try {
+        const img = await downloadBuffer(url, 25000);
+        if (img.mime.startsWith('image')) return { ...img, link, name };
+      } catch (error) {
+        console.error('Carte statique :', error.message);
+      }
+    }
+    const ai = await generateImage(`Realistic satellite map view centered on ${location} with a red pin marker`);
+    return { ...ai, link, name };
+  } catch (error) {
+    console.error('Carte :', error.message);
+    const ai = await generateImage(`Realistic satellite map view of ${location} with a red pin marker`);
+    return { ...ai, link: `https://www.google.com/maps/search/${encodeURIComponent(location)}`, name: location };
   }
-
-  const speech = String(text).slice(0, 200);
-  const url = googleTTS.getAudioUrl(speech, {
-    lang: 'fr',
-    slow: false,
-    host: 'https://translate.google.com',
-    timeout: 10000
-  });
-
-  const { buffer } = await downloadBuffer(url, 20000);
-  return { buffer, mime: 'audio/mpeg' };
 }
 
-// 👁️ Vision : décrit une image et renvoie le texte
+// 🔊 VOIX : trois moteurs de secours, texte long accepté
+function splitSpeech(text, max = 190) {
+  const sentences = String(text).match(/[^.!?;:\n]+[.!?;:]*/g) || [text];
+  const chunks = [];
+  let cur = '';
+  for (const s of sentences.map(x => x.trim()).filter(Boolean)) {
+    if ((cur + ' ' + s).trim().length <= max) {
+      cur = (cur + ' ' + s).trim();
+    } else {
+      if (cur) chunks.push(cur);
+      cur = s;
+      while (cur.length > max) {
+        const cut = cur.lastIndexOf(' ', max) > 40 ? cur.lastIndexOf(' ', max) : max;
+        chunks.push(cur.slice(0, cut).trim());
+        cur = cur.slice(cut).trim();
+      }
+    }
+  }
+  if (cur) chunks.push(cur);
+  return chunks;
+}
+
+async function ttsPollinations(text) {
+  const res = await axios.get(`${GEN}/audio/${encodeURIComponent(text.slice(0, 700))}?voice=${VOICE}${keyParam()}`, {
+    responseType: 'arraybuffer', timeout: 60000, headers: polliHeaders()
+  });
+  const mime = String(res.headers['content-type'] || '').split(';')[0];
+  if (!mime.startsWith('audio')) throw new Error('Pas de son renvoyé');
+  return { buffer: Buffer.from(res.data), mime: 'audio/mpeg' };
+}
+
+async function ttsLegacy(text) {
+  const res = await axios.get(
+    `https://text.pollinations.ai/${encodeURIComponent(text.slice(0, 700))}?model=openai-audio&voice=${VOICE}`,
+    { responseType: 'arraybuffer', timeout: 60000 }
+  );
+  const mime = String(res.headers['content-type'] || '').split(';')[0];
+  if (!mime.startsWith('audio')) throw new Error('Pas de son renvoyé');
+  return { buffer: Buffer.from(res.data), mime: 'audio/mpeg' };
+}
+
+async function ttsGoogle(text) {
+  const chunks = splitSpeech(text).slice(0, 6);
+  const buffers = [];
+  for (const chunk of chunks) {
+    const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=fr&q=${encodeURIComponent(chunk)}`;
+    const { buffer } = await downloadBuffer(url, 20000);
+    buffers.push(buffer);
+  }
+  if (!buffers.length) throw new Error('Texte vide');
+  return { buffer: Buffer.concat(buffers), mime: 'audio/mpeg' };
+}
+
+async function textToSpeech(text) {
+  const clean = String(text).trim();
+  if (!clean) throw new Error('Texte vide');
+  const order = POLLI_KEY ? [ttsPollinations, ttsGoogle, ttsLegacy] : [ttsGoogle, ttsPollinations, ttsLegacy];
+  let last;
+  for (const fn of order) {
+    try {
+      return await fn(clean);
+    } catch (error) {
+      last = error;
+      console.error(`Voix ${fn.name} en échec :`, error.response?.status || error.message);
+    }
+  }
+  throw last || new Error('Voix indisponible');
+}
+
+// 🎧 Écoute un vocal de l'utilisateur (Whisper)
+async function transcribeAudio(url) {
+  const file = await downloadBuffer(url, 30000);
+  const form = new FormData();
+  form.append('file', new Blob([file.buffer], { type: file.mime || 'audio/mp4' }), 'voice.mp4');
+  form.append('model', POLLI_STT_MODEL);
+  form.append('language', 'fr');
+
+  const res = await fetch(`${GEN}/v1/audio/transcriptions`, {
+    method: 'POST',
+    headers: polliHeaders(),
+    body: form
+  });
+  const data = await res.json().catch(() => null);
+  const text = data?.text;
+  if (!res.ok || !text || !String(text).trim()) {
+    throw new Error(data?.error?.message || `transcription ${res.status}`);
+  }
+  return String(text).trim();
+}
+
+// 👁️ Vision
 async function analyzeImage(imageUrl, question) {
   const q = question || 'Décris cette image clairement, en français.';
-
-  // On télécharge l'image puis on l'envoie en base64 (plus fiable que l'URL Messenger)
   const img = await downloadBuffer(imageUrl, 30000);
-  const b64 = img.buffer.toString('base64');
+  const content = [
+    { type: 'text', text: q },
+    { type: 'image_url', image_url: { url: `data:${img.mime};base64,${img.buffer.toString('base64')}` } }
+  ];
+  const body = { model: POLLI_MODEL, messages: [{ role: 'user', content }], max_tokens: 700 };
 
-  const { data } = await withRetry(() =>
-    axios.post(
-      POLLI_TEXT,
-      {
-        model: 'openai',
-        messages: [
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: q },
-              { type: 'image_url', image_url: { url: `data:${img.mime};base64,${b64}` } }
-            ]
-          }
-        ],
-        max_tokens: 700
-      },
-      { timeout: 90000, headers: polliHeaders() }
-    )
-  );
-
-  const text = data?.choices?.[0]?.message?.content;
-  if (!text) throw new Error('Aucune description reçue.');
-  return text;
+  const targets = [
+    { url: `${GEN}/v1/chat/completions`, headers: polliHeaders() },
+    { url: POLLI_TEXT_LEGACY, headers: {} }
+  ];
+  let last;
+  for (const t of targets) {
+    try {
+      const { data } = await withRetry(() => axios.post(t.url, body, { timeout: 90000, headers: t.headers }), 2);
+      const text = data?.choices?.[0]?.message?.content;
+      if (text) return text;
+      throw new Error('Aucune description reçue.');
+    } catch (error) {
+      last = error;
+      console.error('Vision en échec :', error.response?.status || error.message);
+    }
+  }
+  throw last;
 }
-// 🎌 Recherche d'anime : le format exact de l'API n'étant pas connu, la lecture est souple
+
+// 🎌 Anime : API Xalman puis Jikan (MyAnimeList) en secours
 function pickField(obj, keys) {
   for (const k of keys) {
     const v = obj?.[k];
@@ -275,28 +422,21 @@ function findList(data, depth = 0) {
   return [];
 }
 
-async function animeSearch(query) {
-  const { data } = await axios.get(ANIME_URL, { params: { query }, timeout: 25000 });
+async function animeXalman(query) {
+  const { data } = await axios.get(ANIME_URL, { params: { query }, timeout: 20000 });
   if (data?.error) throw new Error(String(data.error));
-
   let list = findList(data);
-  if (!list.length && data?.result && typeof data.result === 'object' && !Array.isArray(data.result)) {
-    list = [data.result];
-  }
+  if (!list.length && data?.result && typeof data.result === 'object' && !Array.isArray(data.result)) list = [data.result];
 
   return list
     .filter(item => item && typeof item === 'object')
     .map(item => {
-      const episodes = typeof item.episodes === 'number' || typeof item.episodes === 'string' ? `${item.episodes} ép.` : null;
+      const episodes = ['number', 'string'].includes(typeof item.episodes) ? `${item.episodes} ép.` : null;
       const score = pickField(item, ['score', 'rating']);
       const info = [
-        pickField(item, ['type']),
-        pickField(item, ['year', 'aired', 'release']),
-        episodes,
-        pickField(item, ['status']),
-        score ? `⭐ ${score}` : null
+        pickField(item, ['type']), pickField(item, ['year', 'aired', 'release']),
+        episodes, pickField(item, ['status']), score ? `⭐ ${score}` : null
       ].filter(Boolean).join(' · ');
-
       return {
         title: pickField(item, ['title', 'name', 'judul', 'title_english', 'title_romaji']),
         image: pickField(item, ['image', 'thumbnail', 'poster', 'img', 'cover', 'image_url', 'thumb']),
@@ -308,7 +448,31 @@ async function animeSearch(query) {
     .filter(a => a.title);
 }
 
-// 🎵 Chanson IA : renvoie un fichier audio (lecture souple de la réponse)
+async function animeJikan(query) {
+  const { data } = await axios.get('https://api.jikan.moe/v4/anime', {
+    params: { q: query, limit: 5, sfw: true }, timeout: 20000
+  });
+  return (data?.data || []).map(a => ({
+    title: a.title_english || a.title,
+    image: a.images?.jpg?.large_image_url || a.images?.jpg?.image_url || null,
+    url: a.url || null,
+    synopsis: a.synopsis || null,
+    info: [a.type, a.year, a.episodes ? `${a.episodes} ép.` : null, a.status, a.score ? `⭐ ${a.score}` : null]
+      .filter(Boolean).join(' · ')
+  })).filter(a => a.title);
+}
+
+async function animeSearch(query) {
+  try {
+    const list = await animeXalman(query);
+    if (list.length) return list;
+  } catch (error) {
+    console.error('Anime Xalman en échec :', error.response?.status || error.message);
+  }
+  return animeJikan(query);
+}
+
+// 🎵 Chanson IA
 function findAudioUrl(value, strict = true, depth = 0) {
   if (value == null || depth > 4) return null;
   if (typeof value === 'string') {
@@ -336,7 +500,7 @@ function findAudioUrl(value, strict = true, depth = 0) {
 async function aiSong(prompt, seconds) {
   const res = await axios.get(SONG_URL, {
     params: { prompt, duration: seconds },
-    timeout: 150000,
+    timeout: 170000,
     responseType: 'arraybuffer',
     headers: { 'User-Agent': 'Mozilla/5.0' }
   });
@@ -359,24 +523,17 @@ async function aiSong(prompt, seconds) {
   return { buffer: file.buffer, mime: file.mime.startsWith('audio/') ? file.mime : 'audio/mpeg' };
 }
 
-const media = { generateImage, getMapImage, textToSpeech, analyzeImage, downloadBuffer, animeSearch, aiSong };
+const media = {
+  generateImage, getMapImage, textToSpeech, transcribeAudio, analyzeImage,
+  downloadBuffer, animeSearch, aiSong
+};
 
 // ===================== PINTEREST =====================
-const PINTEREST_API = 'https://zetbot-page.onrender.com/api/pinterest';
 const PER_PAGE = 10;
+const pinUrl = pin => (typeof pin === 'string' ? pin : pin?.image || pin?.url || null);
 
-// URL d'une image à partir des formats possibles de l'API
-function pinUrl(pin) {
-  return typeof pin === 'string' ? pin : pin?.image || pin?.url || null;
-}
-
-// 📌 Recherche Pinterest
 async function searchPins(query) {
-  const res = await axios.get(PINTEREST_API, {
-    params: { query },
-    timeout: 25000
-  });
-
+  const res = await axios.get(PINTEREST_API, { params: { query }, timeout: 25000 });
   const pins = res.data?.data || res.data?.pins || res.data?.results || res.data || [];
   if (!Array.isArray(pins)) return [];
   return pins.filter(pinUrl);
@@ -396,16 +553,8 @@ function drawRoundedRect(ctx, x, y, width, height, radius) {
   ctx.closePath();
 }
 
-// 📱 Catalogue en forme de téléphone (10 images numérotées) → Buffer PNG
 async function createCatalogue(pins, query, page) {
-  let canvasLib;
-  try {
-    canvasLib = require('canvas');
-  } catch {
-    throw new Error('Le module canvas n\'est pas installé.');
-  }
-  const { createCanvas, loadImage } = canvasLib;
-
+  const { createCanvas, loadImage } = require('canvas');
   const urls = pins.map(pinUrl);
   const width = 1000;
   const height = 1800;
@@ -425,7 +574,6 @@ async function createCatalogue(pins, query, page) {
   ctx.fill();
 
   const phoneX = 80, phoneY = 60, phoneW = 840, phoneH = 1680, phoneRadius = 50;
-
   ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
   ctx.shadowBlur = 40;
   ctx.shadowOffsetY = 20;
@@ -434,6 +582,7 @@ async function createCatalogue(pins, query, page) {
   ctx.fill();
 
   ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
   ctx.strokeStyle = '#334155';
   ctx.lineWidth = 4;
   drawRoundedRect(ctx, phoneX, phoneY, phoneW, phoneH, phoneRadius);
@@ -448,7 +597,6 @@ async function createCatalogue(pins, query, page) {
   ctx.save();
   drawRoundedRect(ctx, screenX, screenY, screenW, screenH, phoneRadius - 10);
   ctx.clip();
-
   ctx.fillStyle = '#090d16';
   ctx.fillRect(screenX, screenY, screenW, screenH);
 
@@ -456,15 +604,12 @@ async function createCatalogue(pins, query, page) {
   drawRoundedRect(ctx, width / 2 - 90, screenY + 12, 180, 32, 16);
   ctx.fill();
 
-  // Pas d'emoji dans le canvas : ils s'affichent en carrés sur le serveur
   ctx.fillStyle = '#ffffff';
   ctx.font = 'bold 32px sans-serif';
   ctx.fillText(String(query).slice(0, 22).toUpperCase(), screenX + 30, screenY + 90);
-
   ctx.fillStyle = '#e60023';
   ctx.font = 'bold 20px sans-serif';
   ctx.fillText(`PAGE ${page}`, screenX + screenW - 120, screenY + 90);
-
   ctx.fillStyle = '#94a3b8';
   ctx.font = '18px sans-serif';
   ctx.fillText('Reponds avec un numero (1-10) ou "page N"', screenX + 30, screenY + 120);
@@ -473,18 +618,24 @@ async function createCatalogue(pins, query, page) {
   const startY = screenY + 145;
   const itemW = 360, itemH = 260, gapX = 38, gapY = 28;
 
-  const loaded = await Promise.all(urls.map(url => loadImage(url).catch(() => null)));
+  // On télécharge d'abord les images (plus fiable que loadImage(url))
+  const loaded = await Promise.all(
+    urls.map(async u => {
+      try {
+        return await loadImage((await downloadBuffer(u, 15000)).buffer);
+      } catch {
+        return null;
+      }
+    })
+  );
 
   for (let i = 0; i < PER_PAGE; i++) {
-    const row = Math.floor(i / 2);
-    const col = i % 2;
-    const x = startX + col * (itemW + gapX);
-    const y = startY + row * (itemH + gapY);
+    const x = startX + (i % 2) * (itemW + gapX);
+    const y = startY + Math.floor(i / 2) * (itemH + gapY);
 
     ctx.save();
     drawRoundedRect(ctx, x, y, itemW, itemH, 18);
     ctx.clip();
-
     if (loaded[i]) {
       const img = loaded[i];
       const scale = Math.max(itemW / img.width, itemH / img.height);
@@ -502,12 +653,10 @@ async function createCatalogue(pins, query, page) {
     }
     ctx.restore();
 
-    // Pastille avec le numéro
     ctx.fillStyle = '#e60023';
     ctx.beginPath();
     ctx.arc(x + 33, y + 33, 20, 0, Math.PI * 2);
     ctx.fill();
-
     ctx.fillStyle = '#ffffff';
     ctx.font = 'bold 22px sans-serif';
     ctx.textAlign = 'center';
@@ -521,37 +670,27 @@ async function createCatalogue(pins, query, page) {
   drawRoundedRect(ctx, width / 2 - 70, screenY + screenH - 18, 140, 6, 3);
   ctx.fill();
   ctx.restore();
-
   return canvas.toBuffer('image/png');
 }
 const pinterest = { searchPins, createCatalogue, pinUrl, PER_PAGE };
 
 // ===================== ENVOI DE FICHIERS =====================
-// Envoie un fichier (image, audio...) depuis la mémoire, en l'uploadant chez Meta
-// file = { type: 'image' | 'audio' | 'video' | 'file', buffer, mime, filename }
 async function sendAttachment(senderId, file, pageAccessToken, extra = {}) {
   try {
-    const message = {
-      attachment: { type: file.type, payload: { is_reusable: false } }
-    };
+    const message = { attachment: { type: file.type, payload: { is_reusable: false } } };
     if (extra.reply_to) message.reply_to = extra.reply_to;
 
     const form = new FormData();
     form.append('recipient', JSON.stringify({ id: senderId }));
     form.append('messaging_type', 'RESPONSE');
     form.append('message', JSON.stringify(message));
-    form.append(
-      'filedata',
-      new Blob([file.buffer], { type: file.mime || 'application/octet-stream' }),
-      file.filename || 'fichier'
-    );
+    form.append('filedata', new Blob([file.buffer], { type: file.mime || 'application/octet-stream' }), file.filename || 'fichier');
 
     const res = await fetch(
       `https://graph.facebook.com/v21.0/me/messages?access_token=${encodeURIComponent(pageAccessToken)}`,
       { method: 'POST', body: form }
     );
     const data = await res.json().catch(() => null);
-
     if (!res.ok || data?.error) {
       console.error('Error sending attachment:', data?.error || res.status);
       return null;
@@ -563,7 +702,6 @@ async function sendAttachment(senderId, file, pageAccessToken, extra = {}) {
   }
 }
 
-// Affiche « en train d'écrire... » chez l'utilisateur
 async function sendTyping(senderId, pageAccessToken) {
   try {
     await axios.post(
@@ -572,66 +710,32 @@ async function sendTyping(senderId, pageAccessToken) {
       { params: { access_token: pageAccessToken }, timeout: 8000 }
     );
   } catch {
-    // Pas grave si l'indicateur échoue
+    // Pas grave
   }
 }
 
-// ===================== COMMANDE LUMIN =====================
-// ====== Configuration ======
-// Moteurs IA : GPT en premier, Nova prend le relais s'il échoue, puis Pollinations
-const GPT_URL = 'https://xalman-apis.vercel.app/api/gpt-5-mini';
-const NOVA_URL = 'https://xalman-apis.vercel.app/api/nova-ai';
-const ANIME_URL = 'https://xalman-apis.vercel.app/api/animesearch';
-const SONG_URL = 'https://xalman-apis.vercel.app/api/ai-song';
-const SONG_DEFAULT_SECONDS = 30; // durée de la chanson par défaut (5 à 120)
-const BOT_NAME = 'Lumin IA';
-const CREATOR = 'Célestin Olua';
-
-// ✍️ Ce que l'IA sait sur son créateur. Ajoute ici ses vraies infos (une ligne = une info).
-// L'IA n'inventera rien d'autre : si elle ne sait pas, elle le dit.
-const CREATOR_BIO = [
-  `${CREATOR} 🇨🇩 est le créateur de ${BOT_NAME}.`
-  // Exemple : 'Il est né à ..., il aime ...',
-].join(' ');
-
-// Admins (identifiants Messenger séparés par des virgules, variable ADMIN_IDS sur Render)
-const ADMIN_IDS = (process.env.ADMIN_IDS || '').split(',').map(id => id.trim()).filter(Boolean);
-
-// Historique collé dans le prompt (l'API ne reçoit qu'un seul texte).
-// Mets false si l'API retient déjà bien la conversation grâce à conversation_id.
-const USE_LOCAL_HISTORY = true;
-const MAX_HISTORY_CHARS = 1500;
-const MAX_REPLY_CHARS = 1800;
-
-const PIN_TTL_MS = 15 * 60 * 1000;   // le catalogue Pinterest reste actif 15 min
-const IMAGE_TTL_MS = 10 * 60 * 1000; // la dernière image envoyée reste utilisable 10 min
-const NAME_RETRY_MS = 10 * 60 * 1000;
-
-// ====== États temporaires (en RAM) ======
-const pinSessions = new Map(); // senderId -> { query, pins, page, at }
-const lastImages = new Map();  // senderId -> { url, at }
+// ===================== ÉTATS TEMPORAIRES =====================
+const pinSessions = new Map();
+const lastImages = new Map();
+const nameRetry = new Map();
 const NOT_A_NAME = new Set([
   'salut', 'bonjour', 'bonsoir', 'hello', 'hi', 'yo', 'cc', 'slt', 'hey', 'coucou', 'ok', 'oui', 'non',
   'merci', 'lol', 'mdr', 'stop', 'aide', 'help', 'test', 'quoi', 'pourquoi', 'comment', 'imagine',
-  'say', 'pin', 'map', 'song', 'chanson', 'anime', 'reset'
+  'say', 'pin', 'map', 'song', 'chanson', 'anime', 'reset', 'menu', 'voix'
 ]);
-const nameRetry = new Map();   // senderId -> date du dernier échec
 
 const getTime = () => new Date().toLocaleString('fr-FR', { timeZone: 'Africa/Kinshasa' });
+const displayName = user => user.customName || user.firstName || user.name || null;
 
-function getImageUrl(event) {
+function getAttachmentUrl(event, type) {
   const att = (event?.message?.attachments || []).find(
-    a => a.type === 'image' && a.payload?.url && !a.payload?.sticker_id
+    a => a.type === type && a.payload?.url && !a.payload?.sticker_id
   );
   return att ? att.payload.url : null;
 }
 
-const displayName = user => user.customName || user.firstName || user.name || null;
-
-// ====== Nom de l'utilisateur (profil Messenger) ======
-// Cherche le nom de l'utilisateur chez Meta (deux méthodes, la 2e sert de secours)
+// ===================== NOM DE L'UTILISATEUR =====================
 async function fetchProfileName(senderId, token) {
-  // Méthode 1 : profil direct de l'utilisateur
   try {
     const { data } = await axios.get(`https://graph.facebook.com/v21.0/${senderId}`, {
       params: { fields: 'first_name,last_name,name', access_token: token },
@@ -644,7 +748,6 @@ async function fetchProfileName(senderId, token) {
     console.error('Profil Messenger indisponible :', error.response?.data?.error?.message || error.message);
   }
 
-  // Méthode 2 : participants de la conversation avec la page
   try {
     const { data } = await axios.get('https://graph.facebook.com/v21.0/me/conversations', {
       params: { fields: 'participants', user_id: senderId, access_token: token },
@@ -656,14 +759,12 @@ async function fetchProfileName(senderId, token) {
   } catch (error) {
     console.error('Conversations Messenger indisponibles :', error.response?.data?.error?.message || error.message);
   }
-
   return null;
 }
 
 async function ensureProfile(senderId, pageAccessToken) {
   const user = store.getUser(senderId);
   if (user.name || user.firstName) return user;
-
   const lastFail = nameRetry.get(senderId);
   if (lastFail && Date.now() - lastFail < NAME_RETRY_MS) return user;
 
@@ -679,88 +780,85 @@ async function ensureProfile(senderId, pageAccessToken) {
   return user;
 }
 
-// ====== Prompt ======
+// ===================== IA =====================
 function buildSystem(user, isAdmin) {
   const name = displayName(user);
-
   return [
     `Tu es ${BOT_NAME}, une IA Messenger créée par ${CREATOR} 🇨🇩 (ton boss).`,
     `Si on demande qui tu es : "Moi c'est ${BOT_NAME}, créé par ${CREATOR} 😎". Si on demande qui t'a créé : ${CREATOR}.`,
     `Ne parle jamais de la technologie ou de l'entreprise derrière toi. Ne dis jamais "en tant qu'IA".`,
-    `Infos sur ton créateur (n'invente rien de plus, dis que tu ne sais pas sinon) : ${CREATOR_BIO}`,
+    `Tu sais parler en vocal, chanter, créer des images, des cartes, chercher sur Pinterest et des animes, et voir les images. Ne dis jamais que tu ne peux pas : utilise les déclencheurs.`,
+    `Infos sur ton créateur (n'invente rien de plus) : ${CREATOR_BIO}`,
     `Style : pote décontracté, direct, beaucoup d'emojis. Réponses courtes (3 à 6 lignes) sauf si on demande des détails. Réponds dans la langue de l'utilisateur (français par défaut). Pas de titres markdown.`,
     `Déclencheurs, uniquement si la demande l'exige : écris une courte phrase sympa puis le déclencheur seul sur sa ligne :`,
     `IMAGINE_TRIGGER: [description détaillée en anglais de l'image à générer]`,
     `VISION_TRIGGER: [question sur l'image envoyée par l'utilisateur]`,
     `PIN_TRIGGER: [mot-clé de recherche Pinterest]`,
     `MAP_TRIGGER: [nom du lieu]`,
-    `AUDIO_TRIGGER: [texte court à dire en message vocal]`,
+    `AUDIO_TRIGGER: [les VRAIS mots que tu vas dire à voix haute, 2 à 4 phrases naturelles sans emojis]`,
     `ANIME_TRIGGER: [nom de l'anime à chercher]`,
-    `SONG_TRIGGER: [description de la chanson à créer]`,
+    `SONG_TRIGGER: [thème de la chanson à créer, en français]`,
+    `L'utilisateur parle naturellement, jamais avec des commandes. S'il te demande de parler, de dire quelque chose, d'envoyer un vocal ou ta voix ("parle un peu", "dis-moi bonjour en vocal") : une courte phrase puis AUDIO_TRIGGER avec les vrais mots que tu dis, jamais sa demande recopiée.`,
+    `S'il te demande de chanter ou de faire une chanson ("chante un peu", "une chanson pour ma maman") : une courte phrase puis SONG_TRIGGER avec le thème.`,
+    `S'il te demande une image/un dessin, une carte/un lieu, des idées Pinterest, un anime ou de regarder sa photo : utilise le déclencheur correspondant.`,
     name
-      ? `Nom de l'utilisateur : ${name}. Appelle-le par son prénom naturellement, et réponds avec ce nom si on te le demande.`
+      ? `Nom de l'utilisateur : ${name}. Appelle-le par son prénom naturellement.`
       : `Tu ne connais pas le nom de l'utilisateur ; s'il te le donne, retiens-le.`,
     isAdmin ? `Cet utilisateur est un administrateur de confiance du bot.` : '',
     `Date et heure : ${getTime()} (Kinshasa).`
-  ]
-    .filter(Boolean)
-    .join('\n');
+  ].filter(Boolean).join('\n');
 }
 
-function buildHistory(user) {
-  if (!USE_LOCAL_HISTORY) return '';
-
+function historyLines(user, budget) {
+  if (!USE_LOCAL_HISTORY) return [];
   const lines = [];
   let size = 0;
   for (let i = user.history.length - 1; i >= 0; i--) {
     const h = user.history[i];
-    const line = `${h.sender === 'user' ? 'Utilisateur' : 'Assistant'} : ${String(h.text).slice(0, 400)}`;
-    if (size + line.length > MAX_HISTORY_CHARS) break;
-    lines.unshift(line);
-    size += line.length;
+    const text = String(h.text).slice(0, 400);
+    if (size + text.length > budget) break;
+    lines.unshift({ role: h.sender === 'user' ? 'user' : 'assistant', text });
+    size += text.length;
   }
-
-  return lines.length ? `\n\nConversation précédente :\n${lines.join('\n')}` : '';
+  return lines;
 }
 
-// ====== Moteurs IA : si l'un échoue, le suivant prend le relais ======
 function extractText(data) {
   if (typeof data === 'string') return data;
   const r = data?.result;
   if (typeof r === 'string') return r;
-  return (
-    r?.text ||
-    data?.choices?.[0]?.message?.content ||
-    data?.respond ||
-    data?.response ||
-    data?.text ||
-    data?.message ||
-    ''
-  );
+  return r?.text || data?.choices?.[0]?.message?.content || data?.respond || data?.response || data?.text || data?.message || '';
 }
 
-// Pour ajouter un autre moteur (ex. Gemini), ajoute une ligne ici : { name, ask(prompt, conversationId) }
 const ENGINES = [
-  {
-    name: 'gpt-5-mini',
-    ask: (prompt, cid) => axios.get(GPT_URL, { params: { prompt, conversation_id: cid }, timeout: 20000 })
-  },
-  {
-    name: 'nova',
-    ask: prompt => axios.get(NOVA_URL, { params: { prompt }, timeout: 20000 })
-  },
+  { name: 'gpt-5-mini', ask: ({ flat, cid }) => axios.get(GPT_URL, { params: { prompt: flat, conversation_id: cid }, timeout: 20000 }) },
+  { name: 'nova', ask: ({ flat }) => axios.get(NOVA_URL, { params: { prompt: flat }, timeout: 20000 }) },
   {
     name: 'pollinations',
-    ask: prompt =>
-      axios.post(
-        POLLI_TEXT,
-        { model: 'openai', messages: [{ role: 'user', content: prompt }], max_tokens: 600 },
-        { timeout: 25000, headers: polliHeaders() }
-      )
+    ask: ({ messages }) =>
+      axios.post(`${GEN}/v1/chat/completions`, { model: POLLI_MODEL, messages, max_tokens: 600 }, { timeout: 30000, headers: polliHeaders() })
+  },
+  {
+    name: 'pollinations-legacy',
+    ask: ({ messages }) =>
+      axios.post(POLLI_TEXT_LEGACY, { model: 'openai', messages, max_tokens: 600 }, { timeout: 30000 })
   }
 ];
 
-// Dernier recours : réponse locale, pour que l'utilisateur ne voie jamais d'erreur
+async function runEngines(input) {
+  for (const engine of ENGINES) {
+    try {
+      const { data } = await engine.ask(input);
+      const text = extractText(data);
+      if (data?.status === false || typeof text !== 'string' || !text.trim()) throw new Error('réponse vide');
+      return text.trim();
+    } catch (error) {
+      console.error(`Moteur ${engine.name} en échec :`, error.response?.status || error.message);
+    }
+  }
+  return null;
+}
+
 function localFallback(question) {
   const low = String(question || '').toLowerCase();
   if (/salut|slt|\bcc\b|\byo\b|hello|bonjour|bonsoir|coucou/.test(low)) {
@@ -771,65 +869,137 @@ function localFallback(question) {
 }
 
 async function askAI(senderId, question, user, isAdmin) {
-  const prompt =
-    `${buildSystem(user, isAdmin)}${buildHistory(user)}\n\n` +
-    `Nouveau message de l'utilisateur : ${question}\nRéponds maintenant :`;
-  const conversationId = `lumin-${senderId}-${user.epoch || 0}`;
+  const system = buildSystem(user, isAdmin);
+  const q = String(question).slice(0, 1000);
 
-  for (const engine of ENGINES) {
-    try {
-      const { data } = await engine.ask(prompt, conversationId);
-      const text = extractText(data);
-      if (data?.status === false || typeof text !== 'string' || !text.trim()) {
-        throw new Error('réponse vide');
-      }
-      return text.trim();
-    } catch (error) {
-      console.error(`Moteur ${engine.name} en échec :`, error.response?.status || error.message);
-    }
-  }
+  const flatHistory = historyLines(user, FLAT_HISTORY_CHARS)
+    .map(h => `${h.role === 'user' ? 'Utilisateur' : 'Assistant'} : ${h.text}`).join('\n');
+  const flat = `${system}${flatHistory ? `\n\nConversation précédente :\n${flatHistory}` : ''}\n\nNouveau message de l'utilisateur : ${q}\nRéponds maintenant :`;
 
-  return localFallback(question);
+  const messages = [
+    { role: 'system', content: system },
+    ...historyLines(user, MAX_HISTORY_CHARS).map(h => ({ role: h.role, content: h.text })),
+    { role: 'user', content: q }
+  ];
+
+  const answer = await runEngines({ flat, messages, cid: `lumin-${senderId}-${user.epoch || 0}` });
+  return answer
+    ? { text: answer, fallback: false }
+    : { text: localFallback(question), fallback: true };
 }
 
-// Détecte un déclencheur écrit par l'IA (image, vision, Pinterest, carte, voix)
+// Paroles courtes quand le studio de chanson est indisponible
+async function writeLyrics(description) {
+  const prompt = `Écris 8 lignes de paroles de chanson en français sur : ${description}. Uniquement les paroles, sans titre ni commentaire.`;
+  const text = await runEngines({
+    flat: prompt,
+    messages: [{ role: 'user', content: prompt }],
+    cid: `lumin-lyrics-${Date.now()}`
+  });
+  return text ? cleanMarkdown(text) : null;
+}
+
 function parseTrigger(text) {
-  const m = text.match(/(IMAGINE|VISION|PIN|MAP|AUDIO|ANIME|SONG)_TRIGGER:\s*(.*)/i);
+  const m = text.match(/(IMAGINE|VISION|PIN|MAP|AUDIO|ANIME|SONG)_TRIGGER:?\s*([\s\S]*)/i);
   if (!m) return null;
 
-  return {
-    kind: m[1].toUpperCase(),
-    arg: m[2].replace(/^\[|\]$/g, '').trim(),
-    intro: text.slice(0, m.index).trim()
-  };
+  const kind = m[1].toUpperCase();
+  // La voix peut s'étendre sur plusieurs lignes ; les autres déclencheurs tiennent sur une ligne
+  let arg = kind === 'AUDIO' ? m[2] : m[2].split('\n')[0];
+  arg = arg.trim().replace(/^\[/, '').replace(/\]\s*$/, '').trim().slice(0, 900);
+
+  return { kind, arg, intro: text.slice(0, m.index).trim() };
 }
 
+// ===== Demandes naturelles : "parle un peu", "chante un peu"... (aucune commande à connaître) =====
+const POLITE = "(?:(?:s'il te pla[iî]t|s'il vous pla[iî]t|stp|svp|vas-y|vas y|allez|alors|bon|maintenant|et|ok|oui|hey|lumin(?: ia)?)[ ,!.]*)*";
+
+function detectSpeechIntent(text) {
+  const t = String(text).toLowerCase().replace(/[’`]/g, "'").replace(/\s+/g, ' ').trim();
+  if (!t || t.length > 160) return null;
+  const body = t.replace(new RegExp(`^${POLITE}`), '').trim();
+
+  const sing =
+    /^(?:chante|chantes|chantez|chant|fredonne)(?:[- ](?:moi|nous))?(?:\s|$|[!?.,])/.test(body) ||
+    /\b(?:peux|veux|pourrais|saurais|sais)[- ]tu (?:me |nous )?(?:chanter|fredonner)\b/.test(t) ||
+    /\btu (?:peux|veux|pourrais|saurais|sais) (?:me |nous )?(?:chanter|fredonner)\b/.test(t);
+  if (sing) {
+    const m = body.match(/(?:chante|chantes|chantez|chant|fredonne|chanter|fredonner)(?:[- ](?:moi|nous))?\s*(.*)$/);
+    const theme = (m?.[1] || '')
+      .replace(/^(?:un petit peu|un peu|quelque chose|une chanson|un truc|s'il te pla[iî]t|stp|svp)[ ,]*/g, '')
+      .replace(/[?!.]+$/, '')
+      .trim();
+    return { kind: 'sing', theme };
+  }
+
+  const talk =
+    /^(?:parle|parles|parlez|parlons)(?:[- ](?:moi|nous))?(?:\s|$|[!?.,])/.test(body) ||
+    /^dis(?:[- ]moi)? (?:quelque chose|un mot|bonjour|salut|coucou|un truc)\b/.test(body) ||
+    /\b(?:peux|veux|pourrais|saurais)[- ]tu (?:me |nous )?(?:parler|dire quelque chose|lire)\b/.test(t) ||
+    /\btu (?:peux|veux|pourrais|saurais) (?:me |nous )?(?:parler|dire quelque chose|lire)\b/.test(t) ||
+    /\b(?:en vocal|par vocal|message vocal|un vocal|vocalement|[àa] voix haute|entendre (?:ta|votre) voix)\b/.test(t) ||
+    /\b(?:envoie|fais|donne|laisse)[- ]moi (?:un )?(?:vocal|audio|message vocal)\b/.test(t);
+  return talk ? { kind: 'talk' } : null;
+}
+
+// Filet de sécurité si les moteurs IA sont tous en panne : on comprend quand même la demande
+function detectMediaIntent(text) {
+  const t = String(text).toLowerCase().replace(/[’`]/g, "'").replace(/\s+/g, ' ').trim();
+  let m;
+  if ((m = t.match(/(?:dessine|g[ée]n[èe]re|cr[ée]e|fais|fabrique|imagine)(?:[- ]moi)?\s+(?:une?|des|l')?\s*(?:image|photo|dessin|logo|illustration|affiche|wallpaper|portrait)\s*(?:de |d'|du |des |avec |:)?\s*(.+)/)))
+    return { kind: 'IMAGINE', arg: m[1] };
+  if ((m = t.match(/^dessine(?:[- ]moi)?\s+(.+)/))) return { kind: 'IMAGINE', arg: m[1] };
+  if ((m = t.match(/\bcarte\s+(?:de |d'|du |des )?(.+)/)) || (m = t.match(/\blocalise(?:[- ]moi)?\s+(.+)/)))
+    return { kind: 'MAP', arg: m[1].replace(/[?!.]+$/, '') };
+  if ((m = t.match(/\bpinterest\s+(.+)/))) return { kind: 'PIN', arg: m[1] };
+  return null;
+}
+
+// Écrit ce que Lumin va dire à voix haute (en fonction de la demande de l'utilisateur)
+async function composeSpeech(user, request) {
+  const name = displayName(user);
+  const prompt =
+    `Tu es ${BOT_NAME}, créé par ${CREATOR}. L'utilisateur te demande de parler en vocal : "${String(request).slice(0, 300)}". ` +
+    `Écris UNIQUEMENT ce que tu vas dire à voix haute : 3 à 5 phrases naturelles et chaleureuses, dans sa langue (français par défaut), ` +
+    `sans emojis, sans markdown, sans guillemets, sans te présenter si ce n'est pas demandé.` +
+    (name ? ` Son prénom : ${name}.` : '');
+  const text = await runEngines({ flat: prompt, messages: [{ role: 'user', content: prompt }], cid: `lumin-talk-${Date.now()}` });
+
+  const clean = text ? cleanForSpeech((parseTrigger(text) ? parseTrigger(text).intro : text) || text) : '';
+  return clean || `Salut${name ? ' ' + name : ''} ! Moi c'est ${BOT_NAME}, créé par ${CREATOR}. Je suis là pour discuter, créer des images, chanter et plus encore. Dis-moi ce que tu veux !`;
+}
+
+// ===================== COMMANDE LUMIN =====================
 module.exports = {
   name: 'lumin',
-  description: 'Lumin IA : discute, images, voix 🤖',
+  description: 'Lumin IA : discute, images, voix, musique 🤖',
   author: 'Célestin',
 
   async execute(senderId, args, pageAccessToken, sendMessage, event) {
-    const text = args.join(' ').trim();
+    let text = args.join(' ').trim();
     const replyTo = event?.message?.mid ? { mid: event.message.mid } : null;
     const isAdmin = ADMIN_IDS.includes(String(senderId));
     let firstSent = false;
+    let voiceIn = false;
 
-    // Envoie un texte en petites capitales (le premier est un « reply » au message de l'utilisateur)
+    // Texte en petites capitales ; le premier message répond au message de l'utilisateur.
+    // Si sendMessage ne renvoie rien (undefined), on considère que c'est envoyé : pas de doublon.
     const say = async msg => {
       const message = { text: toSmallCaps(msg) };
       if (replyTo && !firstSent) {
         firstSent = true;
         const sent = await sendMessage(senderId, { ...message, reply_to: replyTo }, pageAccessToken);
-        if (sent) return sent;
+        if (sent === null || sent === false) return sendMessage(senderId, message, pageAccessToken);
+        return sent;
       }
       firstSent = true;
       return sendMessage(senderId, message, pageAccessToken);
     };
 
     const sendFile = file => sendAttachment(senderId, file, pageAccessToken);
+    const imageFile = img => ({ type: 'image', buffer: img.buffer, mime: img.mime, filename: 'lumin.jpg' });
+    const audioFile = (a, name = 'lumin.mp3') => ({ type: 'audio', buffer: a.buffer, mime: a.mime || 'audio/mpeg', filename: name });
 
-    // Envoie d'abord un message, puis génère et envoie le fichier
     const deliver = async (intro, makeFile, errorText) => {
       if (intro) await say(intro);
       try {
@@ -837,12 +1007,24 @@ module.exports = {
         const sent = await sendFile(file);
         if (!sent) await say(errorText);
       } catch (error) {
-        console.error('Erreur média :', error.message);
+        console.error('Erreur média :', error.response?.data || error.message);
         await say(errorText);
       }
     };
 
-    const imageFile = img => ({ type: 'image', buffer: img.buffer, mime: img.mime, filename: 'lumin.jpg' });
+    // 🎙️ Lit un texte à voix haute et envoie le vocal
+    const speak = async msg => {
+      try {
+        const clean = cleanForSpeech(msg);
+        if (!clean) return false;
+        sendTyping(senderId, pageAccessToken);
+        const sent = await sendFile(audioFile(await media.textToSpeech(clean)));
+        return Boolean(sent);
+      } catch (error) {
+        console.error('Voix :', error.message);
+        return false;
+      }
+    };
 
     // ===== Actions =====
     const doImagine = (prompt, intro) =>
@@ -852,22 +1034,24 @@ module.exports = {
         '❌ Erreur lors de la génération de l\'image. Réessaie dans un moment 🙏'
       );
 
-    const doMap = (location, intro) =>
-      deliver(
-        intro || `📍 Je prépare la carte de ${location}...`,
-        async () => imageFile(await media.getMapImage(location)),
-        '❌ Impossible d\'afficher la carte pour le moment 🙏'
-      );
+    const doMap = async (location, intro) => {
+      await say(intro || `📍 Je prépare la carte de ${location}...`);
+      try {
+        const map = await media.getMapImage(location);
+        const sent = await sendFile(imageFile(map));
+        if (!sent) return say('❌ Impossible d\'afficher la carte pour le moment 🙏');
+        await say(`📍 ${map.name}\n🔗 ${map.link}`);
+      } catch (error) {
+        console.error('Erreur carte :', error.message);
+        await say('❌ Impossible de trouver ce lieu pour le moment 🙏');
+      }
+    };
 
-    const doSay = (speech, intro) =>
-      deliver(
-        intro || '🎙️ Je prépare ton message vocal...',
-        async () => {
-          const audio = await media.textToSpeech(speech);
-          return { type: 'audio', buffer: audio.buffer, mime: audio.mime, filename: 'lumin.mp3' };
-        },
-        '❌ Impossible de générer la voix pour le moment 🙏'
-      );
+    const doSay = async (speech, intro) => {
+      await say(intro || '🎙️ Je prépare ton message vocal...');
+      const ok = await speak(speech);
+      if (!ok) await say('❌ Impossible de générer la voix pour le moment 🙏');
+    };
 
     const doVision = async (imageUrl, question, intro) => {
       await say(intro || '👁️ Analyse de l\'image en cours...');
@@ -876,6 +1060,7 @@ module.exports = {
         store.addHistory(senderId, 'user', `[Image envoyée]${question ? ' ' + question : ''}`);
         store.addHistory(senderId, 'bot', description);
         for (const chunk of splitText(description, MAX_REPLY_CHARS)) await say(chunk);
+        if (store.getUser(senderId).voice) await speak(description);
       } catch (error) {
         console.error('Erreur vision :', error.response?.data || error.message);
         await say('❌ Impossible d\'analyser cette image 🙏');
@@ -895,7 +1080,6 @@ module.exports = {
         if (items[0].synopsis) msg += `\n\n📝 ${items[0].synopsis.slice(0, 300)}`;
         for (const chunk of splitText(msg, MAX_REPLY_CHARS)) await say(chunk);
 
-        // Puis l'image du premier résultat
         if (items[0].image) {
           try {
             await sendFile(imageFile(await media.downloadBuffer(items[0].image, 20000)));
@@ -909,15 +1093,48 @@ module.exports = {
       }
     };
 
-    const doSong = (description, seconds, intro) =>
-      deliver(
-        intro || `🎵 Je compose ta chanson (${seconds} s), ça peut prendre une minute... ⏳`,
-        async () => {
-          const song = await media.aiSong(description, seconds);
-          return { type: 'audio', buffer: song.buffer, mime: song.mime, filename: 'lumin-chanson.mp3' };
-        },
-        '❌ Impossible de créer la chanson pour le moment 🙏'
-      );
+    const doSong = async (description, seconds, intro) => {
+      await say(intro || `🎵 Je compose ta chanson (${seconds} s), ça peut prendre une minute... ⏳`);
+      try {
+        const song = await media.aiSong(description, seconds);
+        const sent = await sendFile(audioFile(song, 'lumin-chanson.mp3'));
+        if (sent) return;
+        throw new Error('envoi du fichier refusé');
+      } catch (error) {
+        console.error('Erreur chanson :', error.response?.data || error.message);
+      }
+      // Secours : paroles écrites + lues à voix haute
+      const lyrics = await writeLyrics(description);
+      if (lyrics) {
+        await say('🎤 Le studio est saturé, je te donne les paroles et je te les dis en vocal :');
+        for (const chunk of splitText(lyrics, MAX_REPLY_CHARS)) await say(chunk);
+        await speak(lyrics);
+      } else {
+        await say('❌ Impossible de créer la chanson pour le moment 🙏');
+      }
+    };
+
+    // 🗣️ "Parle un peu" : l'IA écrit ce qu'elle dit, puis la voix le lit
+    const doTalk = async (request, intro) => {
+      const user = store.getUser(senderId);
+      await say(intro || '🎙️ Ok, écoute-moi bien...');
+      const speech = await composeSpeech(user, request);
+      store.addHistory(senderId, 'user', request);
+      store.addHistory(senderId, 'bot', speech);
+      const ok = await speak(speech);
+      if (!ok) {
+        await say('🔇 Ma voix fait des siennes, je te l\'écris :');
+        for (const chunk of splitText(speech, MAX_REPLY_CHARS)) await say(chunk);
+      }
+    };
+
+    // 🎤 "Chante un peu" : vraie chanson, ou paroles récitées si le studio est en panne
+    const doSing = async (theme, intro) => {
+      const topic = theme || 'une chanson joyeuse et motivante';
+      store.addHistory(senderId, 'user', `chante : ${topic}`);
+      store.addHistory(senderId, 'bot', `(chanson : ${topic})`);
+      return doSong(`chanson en français : ${topic}`, SONG_DEFAULT_SECONDS, intro || '🎤 Je me chauffe la voix, je te prépare ça... ⏳');
+    };
 
     const doPin = async (query, intro) => {
       await say(intro || `📱 Recherche Pinterest : ${query}...`);
@@ -926,19 +1143,33 @@ module.exports = {
         if (!pins.length) return say('❌ Aucun résultat trouvé sur Pinterest.');
 
         pinSessions.set(senderId, { query, pins, page: 1, at: Date.now() });
-        const buffer = await pinterest.createCatalogue(pins.slice(0, pinterest.PER_PAGE), query, 1);
-        const sent = await sendFile({ type: 'image', buffer, mime: 'image/png', filename: 'pinterest.png' });
-        if (!sent) return say('❌ Impossible d\'envoyer le catalogue 🙏');
-
         const count = Math.min(pinterest.PER_PAGE, pins.length);
-        await say(`📲 Catalogue : ${query}\nRéponds avec un numéro (1-${count}) pour l'image en HD, ou "page 2" 👇`);
+
+        try {
+          const buffer = await pinterest.createCatalogue(pins.slice(0, pinterest.PER_PAGE), query, 1);
+          const sent = await sendFile({ type: 'image', buffer, mime: 'image/png', filename: 'pinterest.png' });
+          if (!sent) throw new Error('envoi refusé');
+          await say(`📲 Catalogue : ${query}\nRéponds avec un numéro (1-${count}) pour l'image en HD, ou "page 2" 👇`);
+        } catch (error) {
+          // Secours sans module canvas : on envoie directement les 5 premières images
+          console.error('Catalogue indisponible :', error.message);
+          let n = 0;
+          for (const pin of pins.slice(0, 5)) {
+            try {
+              const sent = await sendFile(imageFile(await media.downloadBuffer(pinterest.pinUrl(pin), 20000)));
+              if (sent) n++;
+            } catch {
+              // image suivante
+            }
+          }
+          await say(n ? `📲 Voici ${n} images pour "${query}" 👆` : '❌ Impossible d\'envoyer les images Pinterest 🙏');
+        }
       } catch (error) {
         console.error('Erreur Pinterest :', error.message);
         await say('❌ Pinterest est momentanément indisponible 🙏');
       }
     };
 
-    // Choix d'un numéro ou changement de page dans un catalogue Pinterest actif
     const handlePinSession = async () => {
       const session = pinSessions.get(senderId);
       if (!session) return false;
@@ -980,7 +1211,6 @@ module.exports = {
         await say(`❌ Entre un chiffre entre 1 et ${pagePins.length}`);
         return true;
       }
-
       const url = pinterest.pinUrl(pagePins[choice - 1]);
       await deliver(
         `✨ Voici l'image n°${choice} en HD !`,
@@ -994,7 +1224,7 @@ module.exports = {
     sendTyping(senderId, pageAccessToken);
 
     // Image reçue : on la garde 10 min et on l'analyse
-    const incomingImage = getImageUrl(event);
+    const incomingImage = getAttachmentUrl(event, 'image');
     if (incomingImage) {
       lastImages.set(senderId, { url: incomingImage, at: Date.now() });
       return doVision(incomingImage, text);
@@ -1004,19 +1234,51 @@ module.exports = {
       return entry && Date.now() - entry.at < IMAGE_TTL_MS ? entry.url : null;
     };
 
+    // 🎧 Vocal reçu : on le transcrit, puis Lumin répond aussi en vocal
+    const incomingAudio = getAttachmentUrl(event, 'audio');
+    if (incomingAudio && !text) {
+      await say('🎧 J\'écoute ton vocal...');
+      try {
+        text = await media.transcribeAudio(incomingAudio);
+        voiceIn = true;
+        await say(`🗣️ J'ai entendu : ${text}`);
+      } catch (error) {
+        console.error('Erreur transcription :', error.message);
+        await say('❌ Je n\'ai pas réussi à écouter ton vocal. Écris-moi ton message 🙏');
+        return;
+      }
+    }
+
     if (!text) {
-      await say('👋 Salut ! Écris-moi ce que tu veux, ou demande-moi une image, une carte, un vocal ou une recherche Pinterest 😊');
+      await say(WELCOME);
       return;
     }
 
     if (await handlePinSession()) return;
 
-    // Réinitialiser la mémoire
-    if (['reset', 'clear', 'effacer'].includes(text.toLowerCase())) {
+    const low = text.toLowerCase();
+
+    if (['reset', 'clear', 'effacer'].includes(low)) {
       store.clearHistory(senderId);
       pinSessions.delete(senderId);
       lastImages.delete(senderId);
       await say('🧹 Mémoire effacée ! On repart de zéro ✨');
+      return;
+    }
+
+    if (['aide', 'help', 'menu', 'nouveautés', 'nouveautes', 'start'].includes(low)) {
+      await say(WELCOME);
+      return;
+    }
+
+    // 🔊 Mode vocal permanent
+    const voiceCmd = low.match(/^(?:voix|voice|vocal)\s+(on|off|oui|non|active|desactive|désactive)$/);
+    if (voiceCmd) {
+      const user = store.getUser(senderId);
+      user.voice = ['on', 'oui', 'active'].includes(voiceCmd[1]);
+      store.save();
+      await say(user.voice ? '🔊 Mode vocal activé ! Je te réponds maintenant aussi à voix haute 🎙️' : '🔇 Mode vocal désactivé.');
+      if (user.voice) await speak('Mode vocal activé. Maintenant, je te parle !');
       return;
     }
 
@@ -1031,7 +1293,6 @@ module.exports = {
     if (word === 'map' && restText) return doMap(restText);
     if (['anime', 'animé', 'animesearch'].includes(word) && restText) return doAnime(restText);
     if (['song', 'chanson'].includes(word) && restText) {
-      // "song 45 une chanson triste" : le nombre est la durée en secondes
       const m = restText.match(/^(\d{1,3})\s*s?\s+(.+)$/i);
       const seconds = m ? Math.min(120, Math.max(5, parseInt(m[1], 10))) : SONG_DEFAULT_SECONDS;
       return doSong(m ? m[2] : restText, seconds);
@@ -1040,18 +1301,43 @@ module.exports = {
       return doVision(recentImage(), restText);
     }
 
+    // 🗣️ Demandes naturelles : "parle un peu", "chante un peu"... pas besoin de commande
+    const speechIntent = detectSpeechIntent(text);
+    if (speechIntent) {
+      if (speechIntent.kind === 'sing') return doSing(speechIntent.theme);
+      return doTalk(text);
+    }
+
+    const runAction = async (kind, arg, intro) => {
+      switch (kind) {
+        case 'IMAGINE': return doImagine(arg, intro);
+        case 'MAP': return doMap(arg, intro);
+        case 'AUDIO': {
+          // Si l'IA a recopié la demande au lieu de parler, on fait écrire le vrai texte
+          if (detectSpeechIntent(arg) || arg.length < 12) return doTalk(text, intro);
+          return doSay(arg, intro);
+        }
+        case 'PIN': return doPin(arg, intro);
+        case 'ANIME': return doAnime(arg, intro);
+        case 'SONG': return doSing(arg, intro);
+        case 'VISION': {
+          const img = recentImage();
+          if (!img) return say('⚠️ Envoie-moi d\'abord une image, puis redemande-moi 📸');
+          return doVision(img, arg, intro);
+        }
+      }
+    };
+
     // ===== Conversation avec l'IA =====
     try {
       const user = await ensureProfile(senderId, pageAccessToken);
 
-      // "Je m'appelle ..." : l'utilisateur donne lui-même son nom
       const nameMatch = text.match(/^(?:je m['’]appelle|je me nomme|mon nom est|appelle[- ]moi)\s+(.{1,40})$/i);
       if (nameMatch) {
         user.customName = nameMatch[1].replace(/[.!?]+$/, '').trim();
         store.save();
       }
 
-      // Le bot vient de demander le nom : une réponse courte est prise comme le prénom
       if (!displayName(user) && user.awaitingName && !nameMatch) {
         const candidate = text.replace(/[.!?,]+$/, '').trim();
         if (
@@ -1065,37 +1351,32 @@ module.exports = {
         store.save();
       }
 
-      const answer = cleanMarkdown(await askAI(senderId, text, user, isAdmin));
+      const ai = await askAI(senderId, text, user, isAdmin);
+      const answer = cleanMarkdown(ai.text);
       const trigger = parseTrigger(answer);
 
       if (trigger && trigger.arg) {
         const intro = cleanMarkdown(trigger.intro);
         store.addHistory(senderId, 'user', text);
-        store.addHistory(senderId, 'bot', intro || `(${trigger.kind.toLowerCase()} : ${trigger.arg})`);
-
-        switch (trigger.kind) {
-          case 'IMAGINE': return doImagine(trigger.arg, intro);
-          case 'MAP': return doMap(trigger.arg, intro);
-          case 'AUDIO': return doSay(trigger.arg, intro);
-          case 'PIN': return doPin(trigger.arg, intro);
-          case 'ANIME': return doAnime(trigger.arg, intro);
-          case 'SONG': return doSong(trigger.arg, SONG_DEFAULT_SECONDS, intro);
-          case 'VISION': {
-            const img = recentImage();
-            if (!img) return say('⚠️ Envoie-moi d\'abord une image, puis redemande-moi 📸');
-            return doVision(img, trigger.arg, intro);
-          }
-        }
+        store.addHistory(senderId, 'bot', intro || `(${trigger.kind.toLowerCase()} : ${trigger.arg.slice(0, 200)})`);
+        return runAction(trigger.kind, trigger.arg, intro);
       }
 
-      // Réponse normale (si un déclencheur vide traîne, on garde seulement le texte avant)
+      // Moteurs IA en panne : on comprend quand même une demande d'image, de carte ou de Pinterest
+      if (ai.fallback) {
+        const found = detectMediaIntent(text);
+        if (found) return runAction(found.kind, found.arg);
+      }
+
       const finalText = trigger ? trigger.intro || '😊' : answer;
       store.addHistory(senderId, 'user', text);
       store.addHistory(senderId, 'bot', finalText);
 
       for (const chunk of splitText(finalText, MAX_REPLY_CHARS)) await say(chunk);
 
-      // Nom toujours inconnu (Meta ne l'a pas donné) : on le demande une seule fois
+      // Il parle : vocal en plus du texte (mode vocal ou question posée en vocal)
+      if (user.voice || voiceIn) await speak(finalText);
+
       if (!displayName(user) && !user.askedName) {
         user.askedName = true;
         user.awaitingName = true;
