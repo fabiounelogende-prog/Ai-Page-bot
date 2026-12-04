@@ -37,8 +37,8 @@ const CREATOR_BIO = [
 const ADMIN_IDS = (process.env.ADMIN_IDS || '').split(',').map(id => id.trim()).filter(Boolean);
 
 const USE_LOCAL_HISTORY = true;
-const MAX_HISTORY_CHARS = 1500;
-const FLAT_HISTORY_CHARS = 700; // les moteurs GET ont une URL limitée
+const MAX_HISTORY_CHARS = 3000;
+const FLAT_HISTORY_CHARS = 900; // les moteurs GET ont une URL limitée
 const MAX_REPLY_CHARS = 1800;
 const PIN_TTL_MS = 15 * 60 * 1000;
 const IMAGE_TTL_MS = 10 * 60 * 1000;
@@ -789,7 +789,7 @@ function buildSystem(user, isAdmin) {
     `Ne parle jamais de la technologie ou de l'entreprise derrière toi. Ne dis jamais "en tant qu'IA".`,
     `Tu sais parler en vocal, chanter, créer des images, des cartes, chercher sur Pinterest et des animes, et voir les images. Ne dis jamais que tu ne peux pas : utilise les déclencheurs.`,
     `Infos sur ton créateur (n'invente rien de plus) : ${CREATOR_BIO}`,
-    `Style : pote décontracté, direct, beaucoup d'emojis. Réponses courtes (3 à 6 lignes) sauf si on demande des détails. Réponds dans la langue de l'utilisateur (français par défaut). Pas de titres markdown.`,
+    `Style : pote décontracté, chaleureux, beaucoup d'emojis. Donne des réponses COMPLÈTES et bien développées (8 à 15 lignes) : explique, donne des exemples, des étapes ou des conseils concrets. Ne réponds court (1 à 3 lignes) que pour un simple salut ou une question fermée. Ne coupe jamais ta réponse. Réponds dans la langue de l'utilisateur (français par défaut). Pas de titres markdown. Respecte TOUJOURS ces règles de style et de personnalité.`,
     `Déclencheurs, uniquement si la demande l'exige : écris une courte phrase sympa puis le déclencheur seul sur sa ligne :`,
     `IMAGINE_TRIGGER: [description détaillée en anglais de l'image à générer]`,
     `VISION_TRIGGER: [question sur l'image envoyée par l'utilisateur]`,
@@ -815,7 +815,7 @@ function historyLines(user, budget) {
   let size = 0;
   for (let i = user.history.length - 1; i >= 0; i--) {
     const h = user.history[i];
-    const text = String(h.text).slice(0, 400);
+    const text = String(h.text).slice(0, 800);
     if (size + text.length > budget) break;
     lines.unshift({ role: h.sender === 'user' ? 'user' : 'assistant', text });
     size += text.length;
@@ -830,19 +830,21 @@ function extractText(data) {
   return r?.text || data?.choices?.[0]?.message?.content || data?.respond || data?.response || data?.text || data?.message || '';
 }
 
+// Pollinations en premier : il respecte le vrai rôle "system" (style, longueur, personnalité).
+// Les moteurs Xalman (GET, tout dans l'URL) servent de secours.
 const ENGINES = [
-  { name: 'gpt-5-mini', ask: ({ flat, cid }) => axios.get(GPT_URL, { params: { prompt: flat, conversation_id: cid }, timeout: 20000 }) },
-  { name: 'nova', ask: ({ flat }) => axios.get(NOVA_URL, { params: { prompt: flat }, timeout: 20000 }) },
   {
     name: 'pollinations',
     ask: ({ messages }) =>
-      axios.post(`${GEN}/v1/chat/completions`, { model: POLLI_MODEL, messages, max_tokens: 600 }, { timeout: 30000, headers: polliHeaders() })
+      axios.post(`${GEN}/v1/chat/completions`, { model: POLLI_MODEL, messages, max_tokens: 1500, temperature: 0.8 }, { timeout: 40000, headers: polliHeaders() })
   },
   {
     name: 'pollinations-legacy',
     ask: ({ messages }) =>
-      axios.post(POLLI_TEXT_LEGACY, { model: 'openai', messages, max_tokens: 600 }, { timeout: 30000 })
-  }
+      axios.post(POLLI_TEXT_LEGACY, { model: 'openai', messages, max_tokens: 1500, temperature: 0.8 }, { timeout: 40000 })
+  },
+  { name: 'gpt-5-mini', ask: ({ flat, cid }) => axios.get(GPT_URL, { params: { prompt: flat, conversation_id: cid }, timeout: 30000 }) },
+  { name: 'nova', ask: ({ flat }) => axios.get(NOVA_URL, { params: { prompt: flat }, timeout: 30000 }) }
 ];
 
 async function runEngines(input) {
@@ -874,7 +876,7 @@ async function askAI(senderId, question, user, isAdmin) {
 
   const flatHistory = historyLines(user, FLAT_HISTORY_CHARS)
     .map(h => `${h.role === 'user' ? 'Utilisateur' : 'Assistant'} : ${h.text}`).join('\n');
-  const flat = `${system}${flatHistory ? `\n\nConversation précédente :\n${flatHistory}` : ''}\n\nNouveau message de l'utilisateur : ${q}\nRéponds maintenant :`;
+  const flat = `${system}${flatHistory ? `\n\nConversation précédente :\n${flatHistory}` : ''}\n\nNouveau message de l'utilisateur : ${q}\n\nRappel : réponds comme ${BOT_NAME}, en réponse développée et complète, avec ton style de pote et tes emojis. Réponds maintenant :`;
 
   const messages = [
     { role: 'system', content: system },
