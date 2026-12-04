@@ -6,11 +6,11 @@ const { sendMessage } = require('./sendMessage');
 const commands = new Map();
 
 // Commandes autorisées. Mets [] pour autoriser toutes les commandes.
-const ALLOWED_COMMANDS = ['claude3', 'help'];
+const ALLOWED_COMMANDS = ['lumin', 'help'];
 
 // Mets 'claude3' pour que TOUS les messages (même sans écrire claude3) soient envoyés à l'IA.
 // Laisse null pour garder le fonctionnement normal (il faut écrire claude3 avant la question).
-const AUTO_REPLY_COMMAND = 'claude3';
+const AUTO_REPLY_COMMAND = 'lumin';
 
 const commandsDir = path.join(__dirname, '..', 'commands');
 
@@ -92,7 +92,12 @@ async function handleMessage(event, pageAccessToken) {
   const senderId = event.sender.id;
   const rawText = (event.message?.text || '').trim();
 
-  if (!rawText) return;
+  // Une vraie image (pas un autocollant) sans texte est aussi acceptée
+  const hasImage = (event.message?.attachments || []).some(
+    a => a.type === 'image' && !a.payload?.sticker_id
+  );
+
+  if (!rawText && !hasImage) return;
 
   // Seul le nom de la commande est mis en minuscules, pas les arguments
   const parts = rawText.split(/\s+/);
