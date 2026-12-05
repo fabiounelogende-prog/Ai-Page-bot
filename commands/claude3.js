@@ -203,6 +203,7 @@ const store = { getUser, addHistory, clearHistory, save };
 
 // ===================== MÉDIAS =====================
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const errReason = e => String(e?.response?.status ? `HTTP ${e.response.status}` : e?.code || e?.message || 'erreur').slice(0, 80);
 const polliHeaders = () => (POLLI_KEY ? { Authorization: `Bearer ${POLLI_KEY}` } : {});
 const keyParam = () => (POLLI_KEY ? `&key=${encodeURIComponent(POLLI_KEY)}` : '');
 
@@ -414,6 +415,15 @@ async function analyzeImage(imageUrl, question) {
       console.error('Vision en échec :', error.response?.status || error.message);
     }
   }
+  try {
+    const url = `https://text.pollinations.ai/${encodeURIComponent(q)}?model=openai&image=${encodeURIComponent(imageUrl)}`;
+    const { data } = await axios.get(url, { timeout: 90000 });
+    const text = typeof data === 'string' ? data : data?.choices?.[0]?.message?.content;
+    if (text && String(text).trim()) return String(text);
+  } catch (error) {
+    console.error('Vision (secours) en échec :', error.response?.status || error.message);
+    last = last || error;
+  }
   throw last;
 }
 
@@ -616,7 +626,7 @@ const WEATHER_CODES = {
   80: 'Averses 🌦️', 81: 'Averses 🌧️', 82: 'Fortes averses ⛈️', 95: 'Orage ⛈️', 96: 'Orage avec grêle ⛈️', 99: 'Orage violent ⛈️'
 };
 
-async function getWeather(place) {
+async function getWeatherOpenMeteo(place) {
   const geo = await axios.get('https://geocoding-api.open-meteo.com/v1/search', {
     params: { name: place, count: 1, language: 'fr' }, timeout: 15000
   });
@@ -645,6 +655,39 @@ async function getWeather(place) {
     '',
     ...days
   ].join('\n');
+}
+
+async function getWeatherWttr(place) {
+  const { data } = await axios.get(`https://wttr.in/${encodeURIComponent(place)}`, {
+    params: { format: 'j1', lang: 'fr' }, timeout: 20000, headers: { 'User-Agent': 'curl/8.0' }
+  });
+  const c = data?.current_condition?.[0];
+  if (!c) return null;
+  const area = data.nearest_area?.[0];
+  const where = [area?.areaName?.[0]?.value, area?.country?.[0]?.value].filter(Boolean).join(', ') || place;
+  const desc = c.lang_fr?.[0]?.value || c.weatherDesc?.[0]?.value || '';
+  const label = ['Aujourd\'hui', 'Demain', 'Après-demain'];
+  const days = (data.weather || []).slice(0, 3).map((d, i) => {
+    const rain = Math.max(0, ...(d.hourly || []).map(h => Number(h.chanceofrain) || 0));
+    return `${label[i]} : ${d.mintempC}° à ${d.maxtempC}°C · 🌧️ ${rain}%`;
+  });
+  return [
+    `🌍 Météo à ${where}`,
+    `Maintenant : ${c.temp_C}°C (ressenti ${c.FeelsLikeC}°C)${desc ? ' · ' + desc : ''}`,
+    `💧 Humidité ${c.humidity}% · 💨 Vent ${c.windspeedKmph} km/h`,
+    '',
+    ...days
+  ].join('\n');
+}
+
+async function getWeather(place) {
+  try {
+    const r = await getWeatherOpenMeteo(place);
+    if (r) return r;
+  } catch (error) {
+    console.error('Open-Meteo en échec :', error.response?.status || error.message);
+  }
+  return getWeatherWttr(place);
 }
 
 async function getRate(from, to, amount = 1) {
@@ -1080,6 +1123,7 @@ async function searchAnswer(messages, maxTokens) {
       if (typeof text === 'string' && text.trim()) return text.replace(/\[\d+\]/g, '').trim();
     } catch (error) {
       console.error('Recherche web en échec :', error.response?.status || error.message);
+      searchAnswer.lastError = errReason(error);
     }
   }
   return null;
@@ -1293,6 +1337,8 @@ module.exports = {
     let text = args.join(' ').trim();
     const replyTo = event?.message?.mid ? { mid: event.message.mid } : null;
     const isAdmin = ADMIN_IDS.includes(String(senderId));
+    const debug = isAdmin || ADMIN_IDS.length === 0; // sans ADMIN_IDS, la raison des erreurs s'affiche pour tous
+    const why = e => (debug ? `\n🔧 ${errReason(e)}` : '');
     let firstSent = false;
     let voiceIn = false;
 
@@ -1377,7 +1423,7 @@ module.exports = {
         if (store.getUser(senderId).voice) await speak(description);
       } catch (error) {
         console.error('Erreur vision :', error.response?.data || error.message);
-        await say('❌ Impossible d\'analyser cette image 🙏');
+        await say('❌ Impossible d\'analyser cette image 🙏' + why(error));
       }
     };
 
@@ -1504,7 +1550,7 @@ module.exports = {
         await say(`✅ Image modifiée !\n📝 ${String(prompt).slice(0, 200)}`);
       } catch (error) {
         console.error('Erreur édition :', error.response?.status || error.message);
-        await say('❌ Impossible de modifier cette image pour le moment 🙏');
+        await say('❌ Impossible de modifier cette image pour le moment 🙏' + why(error));
       }
     };
 
@@ -1518,7 +1564,7 @@ module.exports = {
         await say(w);
       } catch (error) {
         console.error('Erreur météo :', error.response?.status || error.message);
-        await say('❌ Météo indisponible pour le moment 🙏');
+        await say('❌ Météo indisponible pour le moment 🙏' + why(error));
       }
     };
 
@@ -1557,7 +1603,7 @@ module.exports = {
           { role: 'system', content: liveSystem(user, 'LONGUEUR : 4 à 8 lignes maximum.') },
           { role: 'user', content: String(query).slice(0, 500) }
         ], 800);
-        if (!answer) return say('❌ La recherche en direct est indisponible pour le moment 🙏');
+        if (!answer) return say('❌ La recherche en direct est indisponible pour le moment 🙏' + (debug && searchAnswer.lastError ? `\n🔧 ${searchAnswer.lastError}` : ''));
 
         const finalText = limitReply(cleanMarkdown(answer), 1100);
         store.addHistory(senderId, 'user', query);
@@ -1566,8 +1612,45 @@ module.exports = {
         if (user.voice) await speak(finalText);
       } catch (error) {
         console.error('Erreur recherche :', error.response?.status || error.message);
-        await say('❌ La recherche en direct est indisponible pour le moment 🙏');
+        await say('❌ La recherche en direct est indisponible pour le moment 🙏' + why(error));
       }
+    };
+
+    // 🔧 Diagnostic : teste chaque service et dit lequel est en panne (et pourquoi)
+    const doDiag = async () => {
+      await say('🔧 Test des services en cours, patiente environ 30 secondes...');
+      const ping = [{ role: 'user', content: 'Dis juste ok' }];
+      const tests = [
+        ['IA Pollinations', () => axios.post(`${GEN}/v1/chat/completions`, { model: POLLI_MODEL, messages: ping, max_tokens: 5 }, { timeout: 25000, headers: polliHeaders() })],
+        ['IA Pollinations (ancienne)', () => axios.post(POLLI_TEXT_LEGACY, { model: 'openai', messages: ping, max_tokens: 5 }, { timeout: 25000 })],
+        ['IA Xalman', () => axios.get(GPT_URL, { params: { prompt: 'Dis juste ok' }, timeout: 25000 })],
+        ['Recherche web', () => axios.post(`${GEN}/v1/chat/completions`, { model: POLLI_SEARCH_MODEL, messages: ping, max_tokens: 5 }, { timeout: 30000, headers: polliHeaders() })],
+        ['Météo Open-Meteo', () => axios.get('https://geocoding-api.open-meteo.com/v1/search', { params: { name: 'Kinshasa', count: 1 }, timeout: 20000 })],
+        ['Météo wttr.in', () => axios.get('https://wttr.in/Kinshasa', { params: { format: 'j1' }, timeout: 25000, headers: { 'User-Agent': 'curl/8.0' } })],
+        ['Taux de change', () => axios.get('https://open.er-api.com/v6/latest/USD', { timeout: 20000 })],
+        ['Paroles', () => axios.get(LYRICS_API, { params: { song: 'hello adele' }, timeout: 25000 })],
+        ['Modification d\'image', async () => {
+          const r = await axios.get(EDIT_API, { params: { url: 'https://picsum.photos/200', prompt: 'test' }, timeout: 30000, validateStatus: () => true, responseType: 'arraybuffer' });
+          if (r.status >= 400) throw Object.assign(new Error('refusé'), { response: { status: r.status } });
+        }]
+      ];
+      const run = async ([name, fn]) => {
+        const t0 = Date.now();
+        try {
+          await fn();
+          return `✅ ${name} (${((Date.now() - t0) / 1000).toFixed(1)} s)`;
+        } catch (error) {
+          return `❌ ${name} : ${errReason(error)}`;
+        }
+      };
+      const lines = await Promise.all(tests.map(run));
+      await say([
+        '🔧 Diagnostic Lumin',
+        `🔑 POLLI_KEY : ${POLLI_KEY ? 'oui' : 'NON (certains services Pollinations peuvent refuser)'}`,
+        `👑 ADMIN_IDS : ${ADMIN_IDS.length ? 'oui' : 'non défini'}`,
+        '',
+        ...lines
+      ].join('\n'));
     };
 
     const doPin = async (query, intro) => {
@@ -1732,6 +1815,7 @@ module.exports = {
       const seconds = m ? Math.min(120, Math.max(5, parseInt(m[1], 10))) : SONG_DEFAULT_SECONDS;
       return doSong(m ? m[2] : restText, seconds);
     }
+    if (['diag', 'diagnostic'].includes(word) && debug) return doDiag();
     if (['meteo', 'météo'].includes(word)) return doWeather(restText || 'Kinshasa');
     if (['taux', 'change', 'convertis', 'convertir'].includes(word)) {
       const r = parseRate(restText.toLowerCase());
