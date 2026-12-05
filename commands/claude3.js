@@ -16,6 +16,9 @@ const NOVA_URL = 'https://xalman-apis.vercel.app/api/nova-ai';
 const ANIME_URL = 'https://xalman-apis.vercel.app/api/animesearch';
 const SONG_URL = 'https://xalman-apis.vercel.app/api/ai-song';
 const PINTEREST_API = 'https://zetbot-page.onrender.com/api/pinterest';
+const LYRICS_API = 'https://lyric-stream-api.onrender.com/api/lyrics';
+const TIKTOK_API = 'https://azadx69x-all-apis-top.vercel.app/api/tiktok';
+const EDIT_API = 'https://azadx69x.is-a.dev/api/editor';
 
 // Pollinations : nouvelle API unifiée (gen.pollinations.ai), l'ancienne sert de secours
 const GEN = 'https://gen.pollinations.ai';
@@ -54,6 +57,9 @@ const WELCOME = [
   '📌 pin [mot] : catalogue Pinterest',
   '🗺️ map [lieu] : vraie carte',
   '🎌 anime [nom] : fiche d’un anime',
+  '📜 paroles [titre] : les paroles d’une chanson',
+  '🎞️ tiktok [mot] : une vidéo TikTok',
+  '🖌️ envoie une image puis écris “modifie…” : je retouche ta photo',
   '👁️ envoie une image : je la décris',
   '🧠 pose-moi n’importe quelle question',
   '🧹 reset : j’efface la mémoire',
@@ -523,9 +529,75 @@ async function aiSong(prompt, seconds) {
   return { buffer: file.buffer, mime: file.mime.startsWith('audio/') ? file.mime : 'audio/mpeg' };
 }
 
+// 📜 Paroles de chanson
+async function getLyrics(query) {
+  const { data } = await axios.get(LYRICS_API, { params: { song: query }, timeout: 20000 });
+  if (!data?.success) return null;
+  let image = null;
+  if (data.image) {
+    try {
+      const f = await downloadBuffer(data.image, 15000);
+      if (f.mime.startsWith('image')) image = f;
+    } catch (error) {
+      console.error('Pochette :', error.message);
+    }
+  }
+  return {
+    song: data.song || query,
+    artist: data.artist || null,
+    album: data.album || null,
+    lyrics: String(data.lyrics || '').trim(),
+    image
+  };
+}
+
+// 🎞️ TikTok : une vidéo au hasard parmi les 10 premiers résultats
+async function tiktokSearch(query) {
+  const { data } = await axios.get(TIKTOK_API, { params: { query }, timeout: 25000 });
+  const list = (data?.data || []).filter(v => v?.video_url).slice(0, 10);
+  if (!list.length) return null;
+  const video = list[Math.floor(Math.random() * list.length)];
+  const url = String(video.video_url).replace(/^\[|\]$/g, '');
+  const file = await downloadBuffer(url, 90000);
+  const title = String(video.title || '').trim();
+  return {
+    buffer: file.buffer,
+    mime: file.mime.startsWith('video') ? file.mime : 'video/mp4',
+    url,
+    title,
+    author: video.author ? String(video.author) : null,
+    hashtags: (title.match(/#[\w]+/g) || []).join(' '),
+    stats: video.stats || {}
+  };
+}
+
+// 🖌️ Modifier une image avec un texte
+async function editImage(imageUrl, prompt) {
+  const res = await withRetry(
+    () => axios.get(EDIT_API, {
+      params: { url: imageUrl, prompt },
+      responseType: 'arraybuffer',
+      timeout: 120000,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    }),
+    2
+  );
+  const mime = String(res.headers['content-type'] || '').split(';')[0];
+  if (mime.startsWith('image')) return { buffer: Buffer.from(res.data), mime };
+
+  try {
+    const json = JSON.parse(Buffer.from(res.data).toString('utf-8'));
+    const u = json?.url || json?.image || json?.result || json?.data;
+    if (typeof u === 'string' && /^https?:\/\//.test(u)) return await downloadBuffer(u, 60000);
+  } catch {
+    // pas du JSON
+  }
+  throw new Error('Pas d\'image renvoyée');
+}
+
 const media = {
   generateImage, getMapImage, textToSpeech, transcribeAudio, analyzeImage,
-  downloadBuffer, animeSearch, aiSong
+  downloadBuffer, animeSearch, aiSong, getLyrics, tiktokSearch, editImage
 };
 
 // ===================== PINTEREST =====================
@@ -724,7 +796,59 @@ const NOT_A_NAME = new Set([
   'say', 'pin', 'map', 'song', 'chanson', 'anime', 'reset', 'menu', 'voix'
 ]);
 
-const getTime = () => new Date().toLocaleString('fr-FR', { timeZone: 'Africa/Kinshasa' });
+const getTime = () => {
+  const opts = { timeZone: 'Africa/Kinshasa' };
+  const date = new Date().toLocaleDateString('fr-FR', { ...opts, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+  const hour = new Date().toLocaleTimeString('fr-FR', { ...opts, hour: '2-digit', minute: '2-digit' });
+  return `${date}, ${hour}`;
+};
+
+// 📅 Calendrier des événements fixes (RDC + monde) : [mois, jour, nom]
+const FIXED_EVENTS = [
+  [1, 1, 'Nouvel An'],
+  [1, 4, 'Journée des Martyrs de l\'indépendance (RDC)'],
+  [1, 16, 'Anniversaire de la mort de Laurent-Désiré Kabila (RDC)'],
+  [1, 17, 'Journée des Héros nationaux, mort de Patrice Lumumba (RDC)'],
+  [2, 14, 'Saint-Valentin'],
+  [3, 8, 'Journée internationale des droits des femmes'],
+  [4, 22, 'Journée de la Terre'],
+  [5, 1, 'Fête du Travail'],
+  [5, 17, 'Journée de la Libération (RDC)'],
+  [5, 25, 'Journée de l\'Afrique'],
+  [6, 1, 'Journée de l\'enfance'],
+  [6, 21, 'Fête de la musique'],
+  [6, 30, 'Fête de l\'Indépendance de la RDC 🇨🇩'],
+  [8, 1, 'Fête des Parents (RDC)'],
+  [10, 31, 'Halloween'],
+  [11, 1, 'Toussaint'],
+  [11, 20, 'Journée internationale des droits de l\'enfant'],
+  [12, 1, 'Journée mondiale de lutte contre le sida'],
+  [12, 10, 'Journée des droits de l\'homme'],
+  [12, 25, 'Noël 🎄'],
+  [12, 31, 'Saint-Sylvestre (réveillon)']
+];
+
+function kinshasaToday() {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Kinshasa', year: 'numeric', month: '2-digit', day: '2-digit' })
+    .formatToParts(new Date());
+  const g = t => Number(parts.find(x => x.type === t).value);
+  return { y: g('year'), m: g('month'), d: g('day') };
+}
+
+function upcomingEvents(days = 45) {
+  const n = kinshasaToday();
+  const today = Date.UTC(n.y, n.m - 1, n.d);
+  const list = [];
+  for (const [m, d, label] of FIXED_EVENTS) {
+    let t = Date.UTC(n.y, m - 1, d);
+    if (t < today) t = Date.UTC(n.y + 1, m - 1, d);
+    const diff = Math.round((t - today) / 86400000);
+    if (diff > days) continue;
+    const date = new Date(t).toLocaleDateString('fr-FR', { timeZone: 'UTC', day: 'numeric', month: 'long' });
+    list.push({ diff, text: diff === 0 ? `AUJOURD'HUI : ${label}` : `${label} (${date}, dans ${diff} jour${diff > 1 ? 's' : ''})` });
+  }
+  return list.sort((a, b) => a.diff - b.diff).map(e => e.text).join(' ; ');
+}
 const displayName = user => user.customName || user.firstName || user.name || null;
 
 function getAttachmentUrl(event, type) {
@@ -789,7 +913,7 @@ function buildSystem(user, isAdmin) {
     `Ne parle jamais de la technologie ou de l'entreprise derrière toi. Ne dis jamais "en tant qu'IA".`,
     `Tu sais parler en vocal, chanter, créer des images, des cartes, chercher sur Pinterest et des animes, et voir les images. Ne dis jamais que tu ne peux pas : utilise les déclencheurs.`,
     `Infos sur ton créateur (n'invente rien de plus) : ${CREATOR_BIO}`,
-    `Style : pote décontracté, chaleureux, beaucoup d'emojis. Donne des réponses COMPLÈTES et bien développées (8 à 15 lignes) : explique, donne des exemples, des étapes ou des conseils concrets. Ne réponds court (1 à 3 lignes) que pour un simple salut ou une question fermée. Ne coupe jamais ta réponse. Réponds dans la langue de l'utilisateur (français par défaut). Pas de titres markdown. Respecte TOUJOURS ces règles de style et de personnalité.`,
+    `Style : pote décontracté, chaleureux, avec des emojis. ADAPTE TOUJOURS la longueur à la demande : salut ou question simple = 1 à 3 lignes ; question normale = 3 à 6 lignes ; seulement si on demande des détails, une explication ou un texte = 8 à 12 lignes maximum. Va droit au but, jamais de pavé, pas de répétitions, pas de conclusion inutile, pas de listes interminables. Ne coupe jamais une phrase en plein milieu. Réponds dans la langue de l'utilisateur (français par défaut). Pas de titres markdown.`,
     `Déclencheurs, uniquement si la demande l'exige : écris une courte phrase sympa puis le déclencheur seul sur sa ligne :`,
     `IMAGINE_TRIGGER: [description détaillée en anglais de l'image à générer]`,
     `VISION_TRIGGER: [question sur l'image envoyée par l'utilisateur]`,
@@ -798,14 +922,20 @@ function buildSystem(user, isAdmin) {
     `AUDIO_TRIGGER: [les VRAIS mots que tu vas dire à voix haute, 2 à 4 phrases naturelles sans emojis]`,
     `ANIME_TRIGGER: [nom de l'anime à chercher]`,
     `SONG_TRIGGER: [thème de la chanson à créer, en français]`,
+    `LYRICS_TRIGGER: [titre et artiste de la chanson dont l'utilisateur veut les paroles]`,
+    `TIKTOK_TRIGGER: [mot-clé de recherche pour une vidéo TikTok]`,
+    `EDIT_TRIGGER: [instruction de modification en anglais, pour l'image que l'utilisateur vient d'envoyer]`,
     `L'utilisateur parle naturellement, jamais avec des commandes. S'il te demande de parler, de dire quelque chose, d'envoyer un vocal ou ta voix ("parle un peu", "dis-moi bonjour en vocal") : une courte phrase puis AUDIO_TRIGGER avec les vrais mots que tu dis, jamais sa demande recopiée.`,
     `S'il te demande de chanter ou de faire une chanson ("chante un peu", "une chanson pour ma maman") : une courte phrase puis SONG_TRIGGER avec le thème.`,
+    `S'il veut les paroles d'une chanson : LYRICS_TRIGGER. S'il veut une vidéo TikTok : TIKTOK_TRIGGER. S'il veut modifier/retoucher la photo qu'il vient d'envoyer (changer le fond, ajouter un objet, changer un style...) : EDIT_TRIGGER.`,
     `S'il te demande une image/un dessin, une carte/un lieu, des idées Pinterest, un anime ou de regarder sa photo : utilise le déclencheur correspondant.`,
     name
       ? `Nom de l'utilisateur : ${name}. Appelle-le par son prénom naturellement.`
       : `Tu ne connais pas le nom de l'utilisateur ; s'il te le donne, retiens-le.`,
     isAdmin ? `Cet utilisateur est un administrateur de confiance du bot.` : '',
-    `Date et heure : ${getTime()} (Kinshasa).`
+    `Date et heure actuelles à Kinshasa : ${getTime()}. Si on te demande la date, le jour ou l'heure, donne EXACTEMENT cette information, sans rien changer ni inventer.`,
+    upcomingEvents() ? `Événements proches (calendrier) : ${upcomingEvents()}. Parles-en naturellement si c'est pertinent (fêtes, vœux, anniversaires, compte à rebours).` : '',
+    `Actualité : parfois tu reçois des infos fraîches du web, utilise-les et donne-les clairement. Si tu ne connais pas un événement récent, dis-le honnêtement au lieu d'inventer.`
   ].filter(Boolean).join('\n');
 }
 
@@ -835,13 +965,13 @@ function extractText(data) {
 const ENGINES = [
   {
     name: 'pollinations',
-    ask: ({ messages }) =>
-      axios.post(`${GEN}/v1/chat/completions`, { model: POLLI_MODEL, messages, max_tokens: 1500, temperature: 0.8 }, { timeout: 40000, headers: polliHeaders() })
+    ask: ({ messages, maxTokens }) =>
+      axios.post(`${GEN}/v1/chat/completions`, { model: POLLI_MODEL, messages, max_tokens: maxTokens || 700, temperature: 0.8 }, { timeout: 40000, headers: polliHeaders() })
   },
   {
     name: 'pollinations-legacy',
-    ask: ({ messages }) =>
-      axios.post(POLLI_TEXT_LEGACY, { model: 'openai', messages, max_tokens: 1500, temperature: 0.8 }, { timeout: 40000 })
+    ask: ({ messages, maxTokens }) =>
+      axios.post(POLLI_TEXT_LEGACY, { model: 'openai', messages, max_tokens: maxTokens || 700, temperature: 0.8 }, { timeout: 40000 })
   },
   { name: 'gpt-5-mini', ask: ({ flat, cid }) => axios.get(GPT_URL, { params: { prompt: flat, conversation_id: cid }, timeout: 30000 }) },
   { name: 'nova', ask: ({ flat }) => axios.get(NOVA_URL, { params: { prompt: flat }, timeout: 30000 }) }
@@ -861,6 +991,31 @@ async function runEngines(input) {
   return null;
 }
 
+// 🌍 Actualité : modèles Pollinations avec recherche web
+const POLLI_SEARCH_MODEL = process.env.POLLI_SEARCH_MODEL || 'gemini-search';
+
+function needsLiveInfo(text) {
+  const t = String(text).toLowerCase();
+  return /actu|actualit|nouvelle|news|info(?:s)? du jour|aujourd'?hui|ce soir|cette semaine|ce mois|hier|demain|r[ée]cent|dernier|derni[èe]re|en ce moment|maintenant|d[ée]j[àa] sorti|qu'?est[- ]ce qui (?:se passe|s'est pass)|[ée]v[èe]nement|r[ée]sultat|score|match|classement|champion|[ée]lection|pr[ée]sident|gouvernement|guerre|m[ée]t[ée]o|prix|cours du|taux|sortie|concert|festival|2025|2026|2027/.test(t);
+}
+
+async function searchAnswer(messages, maxTokens) {
+  const targets = [
+    { url: `${GEN}/v1/chat/completions`, body: { model: POLLI_SEARCH_MODEL, messages, max_tokens: maxTokens || 700 }, headers: polliHeaders() },
+    { url: POLLI_TEXT_LEGACY, body: { model: 'searchgpt', messages, max_tokens: maxTokens || 700 }, headers: {} }
+  ];
+  for (const t of targets) {
+    try {
+      const { data } = await axios.post(t.url, t.body, { timeout: 50000, headers: t.headers });
+      const text = extractText(data);
+      if (typeof text === 'string' && text.trim()) return text.trim();
+    } catch (error) {
+      console.error('Recherche web en échec :', error.response?.status || error.message);
+    }
+  }
+  return null;
+}
+
 function localFallback(question) {
   const low = String(question || '').toLowerCase();
   if (/salut|slt|\bcc\b|\byo\b|hello|bonjour|bonsoir|coucou/.test(low)) {
@@ -870,13 +1025,25 @@ function localFallback(question) {
   return `Je t'ai bien reçu 😎 Mon cerveau est un peu chargé, redis-moi ça dans quelques secondes ! 🙏`;
 }
 
+// Longueur adaptée à la demande : court par défaut, plus long seulement si on le demande
+function lengthHint(q) {
+  const t = String(q).toLowerCase();
+  const wantsShort = /en un mot|bref|br[èe]vement|r[ée]sume|court|rapidement|vite fait/.test(t);
+  const wantsLong = /d[ée]tail|explique|d[ée]veloppe|longuement|raconte|histoire|[ée]tapes?|tutoriel|cours|r[ée]dige|[ée]cris[- ]moi|dissertation|lettre|discours|po[eè]me|conseils|comment faire/.test(t);
+  if (wantsShort) return { hint: 'LONGUEUR POUR CE MESSAGE : 1 à 2 lignes maximum.', maxTokens: 300 };
+  if (wantsLong) return { hint: 'LONGUEUR POUR CE MESSAGE : il demande du détail, tu peux faire 8 à 12 lignes maximum.', maxTokens: 1100 };
+  if (t.length < 25) return { hint: 'LONGUEUR POUR CE MESSAGE : 1 à 3 lignes maximum.', maxTokens: 350 };
+  return { hint: 'LONGUEUR POUR CE MESSAGE : 3 à 6 lignes, va droit au but.', maxTokens: 650 };
+}
+
 async function askAI(senderId, question, user, isAdmin) {
-  const system = buildSystem(user, isAdmin);
   const q = String(question).slice(0, 1000);
+  const { hint, maxTokens } = lengthHint(q);
+  const system = `${buildSystem(user, isAdmin)}\n${hint} Pas de pavé, pas de répétitions.`;
 
   const flatHistory = historyLines(user, FLAT_HISTORY_CHARS)
     .map(h => `${h.role === 'user' ? 'Utilisateur' : 'Assistant'} : ${h.text}`).join('\n');
-  const flat = `${system}${flatHistory ? `\n\nConversation précédente :\n${flatHistory}` : ''}\n\nNouveau message de l'utilisateur : ${q}\n\nRappel : réponds comme ${BOT_NAME}, en réponse développée et complète, avec ton style de pote et tes emojis. Réponds maintenant :`;
+  const flat = `${system}${flatHistory ? `\n\nConversation précédente :\n${flatHistory}` : ''}\n\nNouveau message de l'utilisateur : ${q}\n\nRappel : réponds comme ${BOT_NAME}, avec une longueur adaptée à la demande (plutôt courte), ton style de pote et tes emojis. Réponds maintenant :`;
 
   const messages = [
     { role: 'system', content: system },
@@ -884,7 +1051,9 @@ async function askAI(senderId, question, user, isAdmin) {
     { role: 'user', content: q }
   ];
 
-  const answer = await runEngines({ flat, messages, cid: `lumin-${senderId}-${user.epoch || 0}` });
+  let answer = null;
+  if (needsLiveInfo(q)) answer = await searchAnswer(messages, maxTokens);
+  if (!answer) answer = await runEngines({ flat, messages, cid: `lumin-${senderId}-${user.epoch || 0}`, maxTokens });
   return answer
     ? { text: answer, fallback: false }
     : { text: localFallback(question), fallback: true };
@@ -902,7 +1071,7 @@ async function writeLyrics(description) {
 }
 
 function parseTrigger(text) {
-  const m = text.match(/(IMAGINE|VISION|PIN|MAP|AUDIO|ANIME|SONG)_TRIGGER:?\s*([\s\S]*)/i);
+  const m = text.match(/(IMAGINE|VISION|PIN|MAP|AUDIO|ANIME|SONG|LYRICS|TIKTOK|EDIT)_TRIGGER:?\s*([\s\S]*)/i);
   if (!m) return null;
 
   const kind = m[1].toUpperCase();
@@ -942,6 +1111,25 @@ function detectSpeechIntent(text) {
     /\b(?:en vocal|par vocal|message vocal|un vocal|vocalement|[àa] voix haute|entendre (?:ta|votre) voix)\b/.test(t) ||
     /\b(?:envoie|fais|donne|laisse)[- ]moi (?:un )?(?:vocal|audio|message vocal)\b/.test(t);
   return talk ? { kind: 'talk' } : null;
+}
+
+// Demande de modification d'une image déjà envoyée
+function detectEditIntent(text) {
+  const t = String(text).toLowerCase().replace(/[’`]/g, "'").replace(/\s+/g, ' ').trim();
+  if (!t) return false;
+  return /^(?:(?:s'il te pla[iî]t|stp|svp|peux-tu|tu peux|lumin(?: ia)?)[ ,]*)*(?:modifie|modifier|[ée]dite|[ée]diter|retouche|retoucher|transforme|transformer|change|changer|ajoute|ajouter|enl[èe]ve|enlever|supprime|supprimer|remplace|remplacer|colorie|rends|mets|edit)\b/.test(t);
+}
+
+// Paroles et TikTok compris directement, sans dépendre de l'IA
+function detectQuickIntent(text) {
+  const t = String(text).replace(/[’`]/g, "'").replace(/\s+/g, ' ').trim();
+  if (!t || t.length > 90) return null;
+  let m;
+  if ((m = t.match(/^(?:(?:donne|envoie|cherche|trouve|affiche|montre)(?:[- ]moi)?\s+|je (?:veux|voudrais)\s+)?(?:les\s+)?(?:paroles?|lyrics)\s+(?:de la chanson\s+|de\s+|d'|du\s+|des\s+)?(.+)$/i)))
+    return { kind: 'LYRICS', arg: m[1].replace(/[?!.]+$/, '') };
+  if ((m = t.match(/^(?:(?:cherche|trouve|donne|envoie|montre)(?:[- ]moi)?\s+(?:une?\s+)?(?:vid[ée]o\s+)?)?tik ?tok\s+(?:sur\s+|de\s+|d')?(.+)$/i)))
+    return { kind: 'TIKTOK', arg: m[1].replace(/[?!.]+$/, '') };
+  return null;
 }
 
 // Filet de sécurité si les moteurs IA sont tous en panne : on comprend quand même la demande
@@ -1138,6 +1326,64 @@ module.exports = {
       return doSong(`chanson en français : ${topic}`, SONG_DEFAULT_SECONDS, intro || '🎤 Je me chauffe la voix, je te prépare ça... ⏳');
     };
 
+    const doLyrics = async (query, intro) => {
+      await say(intro || `📜 Je cherche les paroles : ${query}...`);
+      try {
+        const r = await media.getLyrics(query);
+        if (!r || !r.lyrics) return say('❌ Paroles introuvables. Essaie avec le titre et l\'artiste 🙏');
+        if (r.image) await sendFile(imageFile(r.image));
+
+        let head = `🎵 ${r.song}`;
+        if (r.artist) head += `\n👤 ${r.artist}`;
+        if (r.album) head += `\n💿 ${r.album}`;
+        let body = r.lyrics;
+        if (body.length > 7000) body = body.slice(0, 7000) + '\n\n... (suite tronquée)';
+
+        store.addHistory(senderId, 'user', `paroles : ${query}`);
+        store.addHistory(senderId, 'bot', `(paroles de ${r.song}${r.artist ? ' - ' + r.artist : ''} envoyées)`);
+        for (const chunk of splitText(`${head}\n\n📜 Paroles :\n${body}`, MAX_REPLY_CHARS)) await say(chunk);
+      } catch (error) {
+        console.error('Erreur paroles :', error.response?.status || error.message);
+        await say('❌ Impossible de récupérer les paroles pour le moment 🙏');
+      }
+    };
+
+    const doTikTok = async (query, intro) => {
+      await say(intro || `🎞️ Je cherche une vidéo TikTok : ${query}...`);
+      try {
+        const v = await media.tiktokSearch(query);
+        if (!v) return say('❌ Aucune vidéo trouvée 🙏');
+
+        const stats = v.stats || {};
+        let info = `🎞️ ${v.title || query}`.slice(0, 300);
+        if (v.author) info += `\n👤 ${v.author}`;
+        if (v.hashtags) info += `\n🏷️ ${v.hashtags}`;
+        info += `\n❤️ ${stats.likes ?? 0} · 💬 ${stats.comments ?? 0} · 🔁 ${stats.shares ?? 0}`;
+
+        const sent = await sendFile({ type: 'video', buffer: v.buffer, mime: v.mime, filename: 'tiktok.mp4' });
+        if (!sent) return say(`❌ Vidéo trop lourde pour Messenger, la voici en lien :\n${v.url}`);
+        await say(info);
+      } catch (error) {
+        console.error('Erreur TikTok :', error.response?.status || error.message);
+        await say('❌ Impossible de récupérer la vidéo TikTok pour le moment 🙏');
+      }
+    };
+
+    const doEdit = async (imageUrl, prompt, intro) => {
+      await say(intro || '🖌️ Je modifie ton image, patiente un instant... ✨');
+      try {
+        const img = await media.editImage(imageUrl, prompt);
+        const sent = await sendFile(imageFile(img));
+        if (!sent) return say('❌ Impossible d\'envoyer l\'image modifiée 🙏');
+        store.addHistory(senderId, 'user', `[Image à modifier] ${prompt}`.slice(0, 300));
+        store.addHistory(senderId, 'bot', '(image modifiée envoyée)');
+        await say(`✅ Image modifiée !\n📝 ${String(prompt).slice(0, 200)}`);
+      } catch (error) {
+        console.error('Erreur édition :', error.response?.status || error.message);
+        await say('❌ Impossible de modifier cette image pour le moment 🙏');
+      }
+    };
+
     const doPin = async (query, intro) => {
       await say(intro || `📱 Recherche Pinterest : ${query}...`);
       try {
@@ -1229,6 +1475,7 @@ module.exports = {
     const incomingImage = getAttachmentUrl(event, 'image');
     if (incomingImage) {
       lastImages.set(senderId, { url: incomingImage, at: Date.now() });
+      if (text && detectEditIntent(text)) return doEdit(incomingImage, text);
       return doVision(incomingImage, text);
     }
     const recentImage = () => {
@@ -1299,6 +1546,13 @@ module.exports = {
       const seconds = m ? Math.min(120, Math.max(5, parseInt(m[1], 10))) : SONG_DEFAULT_SECONDS;
       return doSong(m ? m[2] : restText, seconds);
     }
+    if (['lyrics', 'paroles', 'parole'].includes(word) && restText) return doLyrics(restText);
+    if (['tiktok', 'tt'].includes(word) && restText) return doTikTok(restText);
+    if (['edit', 'modifie', 'modifier', 'édite', 'edite'].includes(word) && restText) {
+      const img = recentImage();
+      if (img) return doEdit(img, restText);
+      if (word === 'edit') return say('⚠️ Envoie-moi d\'abord l\'image à modifier, puis écris : edit [ce que tu veux] 📸');
+    }
     if (['vision', 'voir', 'describe'].includes(word) && recentImage()) {
       return doVision(recentImage(), restText);
     }
@@ -1309,6 +1563,9 @@ module.exports = {
       if (speechIntent.kind === 'sing') return doSing(speechIntent.theme);
       return doTalk(text);
     }
+
+    // 🖌️ Il vient d'envoyer une image et demande de la modifier
+    if (recentImage() && detectEditIntent(text)) return doEdit(recentImage(), text);
 
     const runAction = async (kind, arg, intro) => {
       switch (kind) {
@@ -1322,6 +1579,13 @@ module.exports = {
         case 'PIN': return doPin(arg, intro);
         case 'ANIME': return doAnime(arg, intro);
         case 'SONG': return doSing(arg, intro);
+        case 'LYRICS': return doLyrics(arg, intro);
+        case 'TIKTOK': return doTikTok(arg, intro);
+        case 'EDIT': {
+          const img = recentImage();
+          if (!img) return say('⚠️ Envoie-moi d\'abord l\'image à modifier, puis redemande-moi 📸');
+          return doEdit(img, arg, intro);
+        }
         case 'VISION': {
           const img = recentImage();
           if (!img) return say('⚠️ Envoie-moi d\'abord une image, puis redemande-moi 📸');
@@ -1329,6 +1593,10 @@ module.exports = {
         }
       }
     };
+
+    // 📜🎞️ Paroles et TikTok en langage naturel
+    const quick = detectQuickIntent(text);
+    if (quick) return runAction(quick.kind, quick.arg);
 
     // ===== Conversation avec l'IA =====
     try {
