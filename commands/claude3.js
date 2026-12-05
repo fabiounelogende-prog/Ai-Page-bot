@@ -60,6 +60,8 @@ const WELCOME = [
   '📜 paroles [titre] : les paroles d’une chanson',
   '🎞️ tiktok [mot] : une vidéo TikTok',
   '🖌️ envoie une image puis écris “modifie…” : je retouche ta photo',
+  '🔎 recherche [sujet] : infos en temps réel sur le web',
+  '🌍 météo [ville] · taux 100 usd en cdf · crypto bitcoin',
   '👁️ envoie une image : je la décris',
   '🧠 pose-moi n’importe quelle question',
   '🧹 reset : j’efface la mémoire',
@@ -125,6 +127,17 @@ function cleanForSpeech(text) {
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 900);
+}
+
+// Coupe proprement une réponse trop longue (à la fin d'une phrase)
+function limitReply(text, max = 800) {
+  const src = String(text || '').trim();
+  if (src.length <= max) return src;
+  const cut = src.slice(0, max);
+  const idx = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '), cut.lastIndexOf('.\n'), cut.lastIndexOf('\n'));
+  if (idx > max * 0.4) return cut.slice(0, idx + 1).trim();
+  const sp = cut.lastIndexOf(' ');
+  return (sp > 0 ? cut.slice(0, sp) : cut).trim() + '…';
 }
 
 // ===================== MÉMOIRE =====================
@@ -595,9 +608,62 @@ async function editImage(imageUrl, prompt) {
   throw new Error('Pas d\'image renvoyée');
 }
 
+// 🌍 Données en temps réel (sans clé API)
+const WEATHER_CODES = {
+  0: 'Ciel dégagé ☀️', 1: 'Plutôt dégagé 🌤️', 2: 'Partiellement nuageux ⛅', 3: 'Couvert ☁️',
+  45: 'Brouillard 🌫️', 48: 'Brouillard givrant 🌫️', 51: 'Bruine légère 🌦️', 53: 'Bruine 🌦️', 55: 'Bruine forte 🌦️',
+  61: 'Pluie légère 🌧️', 63: 'Pluie 🌧️', 65: 'Forte pluie 🌧️', 71: 'Neige légère ❄️', 73: 'Neige ❄️', 75: 'Forte neige ❄️',
+  80: 'Averses 🌦️', 81: 'Averses 🌧️', 82: 'Fortes averses ⛈️', 95: 'Orage ⛈️', 96: 'Orage avec grêle ⛈️', 99: 'Orage violent ⛈️'
+};
+
+async function getWeather(place) {
+  const geo = await axios.get('https://geocoding-api.open-meteo.com/v1/search', {
+    params: { name: place, count: 1, language: 'fr' }, timeout: 15000
+  });
+  const g = geo.data?.results?.[0];
+  if (!g) return null;
+
+  const { data } = await axios.get('https://api.open-meteo.com/v1/forecast', {
+    params: {
+      latitude: g.latitude, longitude: g.longitude,
+      current: 'temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m',
+      daily: 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max',
+      timezone: 'auto', forecast_days: 3
+    },
+    timeout: 15000
+  });
+  const c = data.current;
+  const d = data.daily;
+  const label = ['Aujourd\'hui', 'Demain', 'Après-demain'];
+  const days = d.time.map((_, i) =>
+    `${label[i]} : ${Math.round(d.temperature_2m_min[i])}° à ${Math.round(d.temperature_2m_max[i])}°C · ${WEATHER_CODES[d.weather_code[i]] || ''} · 🌧️ ${d.precipitation_probability_max[i] ?? 0}%`
+  );
+  return [
+    `🌍 Météo à ${[g.name, g.admin1, g.country].filter(Boolean).join(', ')}`,
+    `Maintenant : ${Math.round(c.temperature_2m)}°C (ressenti ${Math.round(c.apparent_temperature)}°C) · ${WEATHER_CODES[c.weather_code] || ''}`,
+    `💧 Humidité ${c.relative_humidity_2m}% · 💨 Vent ${Math.round(c.wind_speed_10m)} km/h`,
+    '',
+    ...days
+  ].join('\n');
+}
+
+async function getRate(from, to, amount = 1) {
+  const { data } = await axios.get(`https://open.er-api.com/v6/latest/${from}`, { timeout: 15000 });
+  const rate = data?.rates?.[to];
+  if (data?.result !== 'success' || !rate) return null;
+  return { from, to, amount, rate, result: amount * rate, updated: String(data.time_last_update_utc || '').slice(0, 22) };
+}
+
+async function getCrypto(id) {
+  const { data } = await axios.get('https://api.coingecko.com/api/v3/simple/price', {
+    params: { ids: id, vs_currencies: 'usd,eur', include_24hr_change: true }, timeout: 15000
+  });
+  return data?.[id] || null;
+}
+
 const media = {
   generateImage, getMapImage, textToSpeech, transcribeAudio, analyzeImage,
-  downloadBuffer, animeSearch, aiSong, getLyrics, tiktokSearch, editImage
+  downloadBuffer, animeSearch, aiSong, getLyrics, tiktokSearch, editImage, getWeather, getRate, getCrypto
 };
 
 // ===================== PINTEREST =====================
@@ -925,6 +991,9 @@ function buildSystem(user, isAdmin) {
     `LYRICS_TRIGGER: [titre et artiste de la chanson dont l'utilisateur veut les paroles]`,
     `TIKTOK_TRIGGER: [mot-clé de recherche pour une vidéo TikTok]`,
     `EDIT_TRIGGER: [instruction de modification en anglais, pour l'image que l'utilisateur vient d'envoyer]`,
+    `WEATHER_TRIGGER: [nom de la ville]`,
+    `WEB_TRIGGER: [question à chercher sur le web]`,
+    `Pour la météo : WEATHER_TRIGGER. Pour une info récente ou en temps réel qui a pu changer (actualités, résultats sportifs, prix, personnalités en poste, événements en cours) : WEB_TRIGGER avec la question complète. N'invente jamais une info récente.`,
     `L'utilisateur parle naturellement, jamais avec des commandes. S'il te demande de parler, de dire quelque chose, d'envoyer un vocal ou ta voix ("parle un peu", "dis-moi bonjour en vocal") : une courte phrase puis AUDIO_TRIGGER avec les vrais mots que tu dis, jamais sa demande recopiée.`,
     `S'il te demande de chanter ou de faire une chanson ("chante un peu", "une chanson pour ma maman") : une courte phrase puis SONG_TRIGGER avec le thème.`,
     `S'il veut les paroles d'une chanson : LYRICS_TRIGGER. S'il veut une vidéo TikTok : TIKTOK_TRIGGER. S'il veut modifier/retoucher la photo qu'il vient d'envoyer (changer le fond, ajouter un objet, changer un style...) : EDIT_TRIGGER.`,
@@ -1008,12 +1077,24 @@ async function searchAnswer(messages, maxTokens) {
     try {
       const { data } = await axios.post(t.url, t.body, { timeout: 50000, headers: t.headers });
       const text = extractText(data);
-      if (typeof text === 'string' && text.trim()) return text.trim();
+      if (typeof text === 'string' && text.trim()) return text.replace(/\[\d+\]/g, '').trim();
     } catch (error) {
       console.error('Recherche web en échec :', error.response?.status || error.message);
     }
   }
   return null;
+}
+
+function liveSystem(user, hint) {
+  const name = displayName(user);
+  return [
+    `Tu es ${BOT_NAME}, assistant créé par ${CREATOR} 🇨🇩, avec accès au web en temps réel.`,
+    `Date et heure actuelles à Kinshasa : ${getTime()}.`,
+    `Utilise les infos les plus récentes et précise leur date quand c'est utile. Réponds dans la langue de l'utilisateur (français par défaut), ton pote décontracté avec quelques emojis, sans markdown, sans liens, sans références du type [1].`,
+    hint || '',
+    `Va droit au but, pas de pavé, pas de répétitions.`,
+    name ? `Prénom de l'utilisateur : ${name}.` : ''
+  ].filter(Boolean).join('\n');
 }
 
 function localFallback(question) {
@@ -1030,15 +1111,15 @@ function lengthHint(q) {
   const t = String(q).toLowerCase();
   const wantsShort = /en un mot|bref|br[èe]vement|r[ée]sume|court|rapidement|vite fait/.test(t);
   const wantsLong = /d[ée]tail|explique|d[ée]veloppe|longuement|raconte|histoire|[ée]tapes?|tutoriel|cours|r[ée]dige|[ée]cris[- ]moi|dissertation|lettre|discours|po[eè]me|conseils|comment faire/.test(t);
-  if (wantsShort) return { hint: 'LONGUEUR POUR CE MESSAGE : 1 à 2 lignes maximum.', maxTokens: 300 };
-  if (wantsLong) return { hint: 'LONGUEUR POUR CE MESSAGE : il demande du détail, tu peux faire 8 à 12 lignes maximum.', maxTokens: 1100 };
-  if (t.length < 25) return { hint: 'LONGUEUR POUR CE MESSAGE : 1 à 3 lignes maximum.', maxTokens: 350 };
-  return { hint: 'LONGUEUR POUR CE MESSAGE : 3 à 6 lignes, va droit au but.', maxTokens: 650 };
+  if (wantsShort) return { hint: 'LONGUEUR POUR CE MESSAGE : 1 à 2 lignes maximum.', maxTokens: 300, maxChars: 280 };
+  if (wantsLong) return { hint: 'LONGUEUR POUR CE MESSAGE : il demande du détail, tu peux faire 8 à 12 lignes maximum.', maxTokens: 1100, maxChars: 1600 };
+  if (t.length < 25) return { hint: 'LONGUEUR POUR CE MESSAGE : 1 à 3 lignes maximum.', maxTokens: 350, maxChars: 350 };
+  return { hint: 'LONGUEUR POUR CE MESSAGE : 3 à 6 lignes, va droit au but.', maxTokens: 650, maxChars: 800 };
 }
 
 async function askAI(senderId, question, user, isAdmin) {
   const q = String(question).slice(0, 1000);
-  const { hint, maxTokens } = lengthHint(q);
+  const { hint, maxTokens, maxChars } = lengthHint(q);
   const system = `${buildSystem(user, isAdmin)}\n${hint} Pas de pavé, pas de répétitions.`;
 
   const flatHistory = historyLines(user, FLAT_HISTORY_CHARS)
@@ -1052,11 +1133,14 @@ async function askAI(senderId, question, user, isAdmin) {
   ];
 
   let answer = null;
-  if (needsLiveInfo(q)) answer = await searchAnswer(messages, maxTokens);
+  if (needsLiveInfo(q)) {
+    const recent = messages.slice(-5, -1).filter(m => m.role !== 'system');
+    answer = await searchAnswer([{ role: 'system', content: liveSystem(user, hint) }, ...recent, { role: 'user', content: q }], maxTokens);
+  }
   if (!answer) answer = await runEngines({ flat, messages, cid: `lumin-${senderId}-${user.epoch || 0}`, maxTokens });
   return answer
-    ? { text: answer, fallback: false }
-    : { text: localFallback(question), fallback: true };
+    ? { text: answer, fallback: false, maxChars }
+    : { text: localFallback(question), fallback: true, maxChars };
 }
 
 // Paroles courtes quand le studio de chanson est indisponible
@@ -1071,7 +1155,7 @@ async function writeLyrics(description) {
 }
 
 function parseTrigger(text) {
-  const m = text.match(/(IMAGINE|VISION|PIN|MAP|AUDIO|ANIME|SONG|LYRICS|TIKTOK|EDIT)_TRIGGER:?\s*([\s\S]*)/i);
+  const m = text.match(/(IMAGINE|VISION|PIN|MAP|AUDIO|ANIME|SONG|LYRICS|TIKTOK|EDIT|WEATHER|WEB)_TRIGGER:?\s*([\s\S]*)/i);
   if (!m) return null;
 
   const kind = m[1].toUpperCase();
@@ -1113,6 +1197,31 @@ function detectSpeechIntent(text) {
   return talk ? { kind: 'talk' } : null;
 }
 
+const COINS = {
+  bitcoin: 'bitcoin', btc: 'bitcoin', ethereum: 'ethereum', eth: 'ethereum', solana: 'solana', sol: 'solana',
+  bnb: 'binancecoin', xrp: 'ripple', ripple: 'ripple', dogecoin: 'dogecoin', doge: 'dogecoin',
+  usdt: 'tether', tether: 'tether', cardano: 'cardano', ada: 'cardano', tron: 'tron', trx: 'tron',
+  litecoin: 'litecoin', ltc: 'litecoin', ton: 'the-open-network', toncoin: 'the-open-network'
+};
+
+const CUR = {
+  usd: 'USD', dollar: 'USD', dollars: 'USD', eur: 'EUR', euro: 'EUR', euros: 'EUR', cdf: 'CDF', franc: 'CDF',
+  francs: 'CDF', 'franc congolais': 'CDF', fc: 'CDF', xaf: 'XAF', xof: 'XOF', fcfa: 'XAF', gbp: 'GBP', livre: 'GBP',
+  livres: 'GBP', cad: 'CAD', zar: 'ZAR', ngn: 'NGN', rwf: 'RWF', ugx: 'UGX', kes: 'KES', tzs: 'TZS',
+  aed: 'AED', cny: 'CNY', jpy: 'JPY', inr: 'INR', mad: 'MAD', chf: 'CHF'
+};
+
+// "100 usd en cdf", "combien font 50 euros en dollars", "taux usd cdf"
+function parseRate(low) {
+  const m = String(low).trim().match(/^(?:(?:convertis?|combien (?:font|fait|vaut|valent)|taux(?: de change)?(?: de)?)\s+)?(\d+(?:[ .,]\d+)*)?\s*([a-zé]+(?: congolais)?)\s+(?:en|to|vers|->)\s+([a-zé]+)\s*\??$/);
+  if (!m) return null;
+  const from = CUR[m[2]];
+  const to = CUR[m[3]];
+  if (!from || !to || from === to) return null;
+  const amount = m[1] ? parseFloat(m[1].replace(/\s/g, '').replace(',', '.')) : 1;
+  return { amount: amount > 0 ? amount : 1, from, to };
+}
+
 // Demande de modification d'une image déjà envoyée
 function detectEditIntent(text) {
   const t = String(text).toLowerCase().replace(/[’`]/g, "'").replace(/\s+/g, ' ').trim();
@@ -1129,6 +1238,21 @@ function detectQuickIntent(text) {
     return { kind: 'LYRICS', arg: m[1].replace(/[?!.]+$/, '') };
   if ((m = t.match(/^(?:(?:cherche|trouve|donne|envoie|montre)(?:[- ]moi)?\s+(?:une?\s+)?(?:vid[ée]o\s+)?)?tik ?tok\s+(?:sur\s+|de\s+|d')?(.+)$/i)))
     return { kind: 'TIKTOK', arg: m[1].replace(/[?!.]+$/, '') };
+
+  const low = t.toLowerCase();
+  if ((m = low.match(/^(?:(?:quelle?(?: est)?|donne(?:-moi)?|dis(?:-moi)?|c'est quoi)\s+(?:la\s+)?)?m[ée]t[ée]o(?:\s+(?:actuelle\s+)?(?:à |a |de |du |en |au |pour |sur )?(.+))?$/)))
+    return { kind: 'WEATHER', arg: (m[1] || 'Kinshasa').replace(/[?!.]+$/, '') };
+  if ((m = low.match(/^(?:il fait quel temps|quel temps (?:fait-il )?|quelle temp[ée]rature (?:fait-il )?)(?:à |a |de |en |au |sur )?(.+)$/)))
+    return { kind: 'WEATHER', arg: m[1].replace(/[?!.]+$/, '') };
+
+  if ((m = low.match(/^(?:combien (?:vaut|co[uû]te)|prix|cours|valeur)\s+(?:actuel\s+)?(?:du |de la |de l'|d'|de |le |la )?([a-z]+)\s*\??$/)) && COINS[m[1]])
+    return { kind: 'CRYPTO', arg: COINS[m[1]] };
+
+  const rate = parseRate(low);
+  if (rate) return { kind: 'RATE', arg: `${rate.amount}|${rate.from}|${rate.to}` };
+
+  if ((m = low.match(/^(?:recherche|cherche)\s+(?:sur\s+)?(?:le\s+)?(?:web|internet|google)\s+(.+)$/)))
+    return { kind: 'WEB', arg: m[1].replace(/[?!.]+$/, '') };
   return null;
 }
 
@@ -1384,6 +1508,68 @@ module.exports = {
       }
     };
 
+    const doWeather = async (place, intro) => {
+      await say(intro || `🌍 Je regarde la météo à ${place}...`);
+      try {
+        const w = await media.getWeather(place);
+        if (!w) return say('❌ Ville introuvable. Essaie avec le nom de la ville et du pays 🙏');
+        store.addHistory(senderId, 'user', `météo ${place}`);
+        store.addHistory(senderId, 'bot', `(météo de ${place} envoyée)`);
+        await say(w);
+      } catch (error) {
+        console.error('Erreur météo :', error.response?.status || error.message);
+        await say('❌ Météo indisponible pour le moment 🙏');
+      }
+    };
+
+    const doRate = async (amount, from, to, intro) => {
+      if (intro) await say(intro);
+      try {
+        const r = await media.getRate(from, to, amount);
+        if (!r) return say('❌ Taux de change indisponible pour cette paire 🙏');
+        const f = n => Number(n).toLocaleString('fr-FR', { maximumFractionDigits: 4 });
+        await say(`💱 ${f(r.amount)} ${r.from} = ${f(r.result)} ${r.to}\n📊 1 ${r.from} = ${f(r.rate)} ${r.to}${r.updated ? `\n🕒 Mis à jour : ${r.updated}` : ''}`);
+      } catch (error) {
+        console.error('Erreur taux :', error.response?.status || error.message);
+        await say('❌ Taux de change indisponible pour le moment 🙏');
+      }
+    };
+
+    const doCrypto = async (id, intro) => {
+      if (intro) await say(intro);
+      try {
+        const r = await media.getCrypto(id);
+        if (!r) return say('❌ Cours indisponible pour cette crypto 🙏');
+        const f = n => Number(n).toLocaleString('fr-FR', { maximumFractionDigits: 6 });
+        const ch = typeof r.usd_24h_change === 'number' ? `${r.usd_24h_change >= 0 ? '📈 +' : '📉 '}${r.usd_24h_change.toFixed(2)}% sur 24 h` : '';
+        await say(`🪙 ${id.toUpperCase()}\n💵 ${f(r.usd)} USD · 💶 ${f(r.eur)} EUR${ch ? `\n${ch}` : ''}`);
+      } catch (error) {
+        console.error('Erreur crypto :', error.response?.status || error.message);
+        await say('❌ Cours des cryptos indisponible pour le moment (réessaie dans une minute) 🙏');
+      }
+    };
+
+    const doWeb = async (query, intro) => {
+      await say(intro || '🔎 Je cherche ça en direct...');
+      try {
+        const user = store.getUser(senderId);
+        const answer = await searchAnswer([
+          { role: 'system', content: liveSystem(user, 'LONGUEUR : 4 à 8 lignes maximum.') },
+          { role: 'user', content: String(query).slice(0, 500) }
+        ], 800);
+        if (!answer) return say('❌ La recherche en direct est indisponible pour le moment 🙏');
+
+        const finalText = limitReply(cleanMarkdown(answer), 1100);
+        store.addHistory(senderId, 'user', query);
+        store.addHistory(senderId, 'bot', finalText);
+        for (const chunk of splitText(finalText, MAX_REPLY_CHARS)) await say(chunk);
+        if (user.voice) await speak(finalText);
+      } catch (error) {
+        console.error('Erreur recherche :', error.response?.status || error.message);
+        await say('❌ La recherche en direct est indisponible pour le moment 🙏');
+      }
+    };
+
     const doPin = async (query, intro) => {
       await say(intro || `📱 Recherche Pinterest : ${query}...`);
       try {
@@ -1546,6 +1732,20 @@ module.exports = {
       const seconds = m ? Math.min(120, Math.max(5, parseInt(m[1], 10))) : SONG_DEFAULT_SECONDS;
       return doSong(m ? m[2] : restText, seconds);
     }
+    if (['meteo', 'météo'].includes(word)) return doWeather(restText || 'Kinshasa');
+    if (['taux', 'change', 'convertis', 'convertir'].includes(word)) {
+      const r = parseRate(restText.toLowerCase());
+      if (r) return doRate(r.amount, r.from, r.to);
+      return say('💱 Exemple : taux 100 usd en cdf');
+    }
+    if (word === 'crypto') {
+      const id = COINS[restText.toLowerCase()];
+      return id ? doCrypto(id) : say('🪙 Exemple : crypto bitcoin (dispo : bitcoin, ethereum, solana, bnb, xrp, doge, usdt, cardano, tron, litecoin, ton)');
+    }
+    if (['recherche', 'search'].includes(word) && restText) return doWeb(restText);
+    if (['actu', 'actus', 'actualite', 'actualité', 'actualites', 'actualités', 'news'].includes(word)) {
+      return doWeb(restText ? `dernières actualités : ${restText}` : 'les dernières actualités du jour en RDC et dans le monde');
+    }
     if (['lyrics', 'paroles', 'parole'].includes(word) && restText) return doLyrics(restText);
     if (['tiktok', 'tt'].includes(word) && restText) return doTikTok(restText);
     if (['edit', 'modifie', 'modifier', 'édite', 'edite'].includes(word) && restText) {
@@ -1580,6 +1780,13 @@ module.exports = {
         case 'ANIME': return doAnime(arg, intro);
         case 'SONG': return doSing(arg, intro);
         case 'LYRICS': return doLyrics(arg, intro);
+        case 'WEATHER': return doWeather(arg, intro);
+        case 'WEB': return doWeb(arg, intro);
+        case 'CRYPTO': return doCrypto(arg, intro);
+        case 'RATE': {
+          const [amount, from, to] = arg.split('|');
+          return doRate(parseFloat(amount) || 1, from, to, intro);
+        }
         case 'TIKTOK': return doTikTok(arg, intro);
         case 'EDIT': {
           const img = recentImage();
@@ -1638,7 +1845,7 @@ module.exports = {
         if (found) return runAction(found.kind, found.arg);
       }
 
-      const finalText = trigger ? trigger.intro || '😊' : answer;
+      const finalText = trigger ? trigger.intro || '😊' : limitReply(answer, ai.maxChars || 800);
       store.addHistory(senderId, 'user', text);
       store.addHistory(senderId, 'bot', finalText);
 
