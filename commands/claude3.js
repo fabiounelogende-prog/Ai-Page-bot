@@ -389,10 +389,62 @@ async function transcribeAudio(url) {
   return String(text).trim();
 }
 
+// 👁️ Vision Gemini : clés lues dans l'environnement Render (jamais écrites dans le code)
+//   GEMINI_API_KEY_GPT4 (principale), GEMINI_API_KEY_FALLBACK (secours), GEMINI_API_KEY (au choix)
+//   GEMINI_MODELS (facultatif) : modèles séparés par des virgules
+const geminiKeys = () =>
+  [process.env.GEMINI_API_KEY_GPT4, process.env.GEMINI_API_KEY_FALLBACK, process.env.GEMINI_API_KEY]
+    .map(k => String(k || '').trim())
+    .filter((k, i, a) => k.length > 20 && !/ta[_ ]cl[ée]|cl[ée] api/i.test(k) && a.indexOf(k) === i);
+const geminiModels = () =>
+  (process.env.GEMINI_MODELS || 'gemini-3.1-flash-lite,gemini-3.1-flash-lite-preview,gemini-3.5-flash-lite,gemini-2.5-flash-lite')
+    .split(',').map(m => m.trim()).filter(Boolean);
+
+async function geminiVision(img, question) {
+  const keys = geminiKeys();
+  if (!keys.length) return null;
+
+  const mimeType = ['image/png', 'image/webp', 'image/jpeg', 'image/gif'].includes(img.mime) ? img.mime : 'image/jpeg';
+  const b64 = img.buffer.toString('base64');
+  const system =
+    `Tu es "${BOT_NAME}", créé par "${CREATOR}". Analyse cette image avec exactitude (zéro hallucination). ` +
+    `Réponds en français naturel et précis, en 4 à 8 lignes maximum sauf si on demande plus de détails, sans lien URL ni markdown.`;
+
+  let attempts = 0;
+  for (const key of keys) {
+    for (const model of geminiModels()) {
+      if (attempts >= 4) break; // chaque tentative renvoie l'image en base64
+      attempts++;
+      try {
+        const { data } = await axios.post(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+          {
+            systemInstruction: { parts: [{ text: system }] },
+            contents: [{ role: 'user', parts: [{ text: question }, { inline_data: { mime_type: mimeType, data: b64 } }] }],
+            generationConfig: { temperature: 0.2, maxOutputTokens: 1200, thinkingConfig: { thinkingBudget: 0 } }
+          },
+          { headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, timeout: 25000, maxBodyLength: 8 * 1024 * 1024 }
+        );
+        const text = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
+        if (text.length > 1) return text;
+      } catch (error) {
+        geminiVision.lastError = errReason(error);
+        console.error(`Gemini ${model} en échec :`, error.response?.status || error.message);
+      }
+    }
+  }
+  return null;
+}
+
 // 👁️ Vision
 async function analyzeImage(imageUrl, question) {
   const q = question || 'Décris cette image clairement, en français.';
   const img = await downloadBuffer(imageUrl, 30000);
+
+  // 1) Gemini (si une clé est définie sur Render), 2) Pollinations en secours
+  const gem = await geminiVision(img, q);
+  if (gem) return gem;
+
   const content = [
     { type: 'text', text: q },
     { type: 'image_url', image_url: { url: `data:${img.mime};base64,${img.buffer.toString('base64')}` } }
@@ -1416,14 +1468,14 @@ module.exports = {
     const doVision = async (imageUrl, question, intro) => {
       await say(intro || '👁️ Analyse de l\'image en cours...');
       try {
-        const description = cleanMarkdown(await media.analyzeImage(imageUrl, question));
+        const description = limitReply(cleanMarkdown(await media.analyzeImage(imageUrl, question)), 1500);
         store.addHistory(senderId, 'user', `[Image envoyée]${question ? ' ' + question : ''}`);
         store.addHistory(senderId, 'bot', description);
         for (const chunk of splitText(description, MAX_REPLY_CHARS)) await say(chunk);
         if (store.getUser(senderId).voice) await speak(description);
       } catch (error) {
         console.error('Erreur vision :', error.response?.data || error.message);
-        await say('❌ Impossible d\'analyser cette image 🙏' + why(error));
+        await say('❌ Impossible d\'analyser cette image 🙏' + why(error) + (debug && geminiVision.lastError ? `\n🔧 Gemini : ${geminiVision.lastError}` : ''));
       }
     };
 
@@ -1628,6 +1680,11 @@ module.exports = {
         ['Météo Open-Meteo', () => axios.get('https://geocoding-api.open-meteo.com/v1/search', { params: { name: 'Kinshasa', count: 1 }, timeout: 20000 })],
         ['Météo wttr.in', () => axios.get('https://wttr.in/Kinshasa', { params: { format: 'j1' }, timeout: 25000, headers: { 'User-Agent': 'curl/8.0' } })],
         ['Taux de change', () => axios.get('https://open.er-api.com/v6/latest/USD', { timeout: 20000 })],
+        ...(geminiKeys().length ? [['Gemini (vision)', () => axios.post(
+          `https://generativelanguage.googleapis.com/v1beta/models/${geminiModels()[0]}:generateContent`,
+          { contents: [{ role: 'user', parts: [{ text: 'Dis juste ok' }] }], generationConfig: { maxOutputTokens: 10 } },
+          { headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiKeys()[0] }, timeout: 25000 }
+        )]] : []),
         ['Paroles', () => axios.get(LYRICS_API, { params: { song: 'hello adele' }, timeout: 25000 })],
         ['Modification d\'image', async () => {
           const r = await axios.get(EDIT_API, { params: { url: 'https://picsum.photos/200', prompt: 'test' }, timeout: 30000, validateStatus: () => true, responseType: 'arraybuffer' });
@@ -1647,6 +1704,7 @@ module.exports = {
       await say([
         '🔧 Diagnostic Lumin',
         `🔑 POLLI_KEY : ${POLLI_KEY ? 'oui' : 'NON (certains services Pollinations peuvent refuser)'}`,
+        `🔑 Clé Gemini (vision) : ${geminiKeys().length ? geminiKeys().length + ' trouvée(s)' : 'NON (GEMINI_API_KEY_GPT4 absente ou invalide sur Render)'}`,
         `👑 ADMIN_IDS : ${ADMIN_IDS.length ? 'oui' : 'non défini'}`,
         '',
         ...lines
