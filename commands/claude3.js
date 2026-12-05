@@ -431,6 +431,12 @@ async function geminiCall(model, key, body, { timeout = 40000, maxBodyLength, th
   }
 }
 
+// Recherche Google (grounding) : sur Gemini 3, elle demande un compte avec facturation activée.
+// On essaie donc aussi des modèles 2.5. Modifiable avec GEMINI_SEARCH_MODELS.
+const geminiSearchModels = () =>
+  (process.env.GEMINI_SEARCH_MODELS || 'gemini-3.8-flash,gemini-2.5-flash,gemini-2.5-flash-lite')
+    .split(',').map(m => m.trim()).filter(Boolean);
+
 async function geminiVision(img, question) {
   const keys = geminiKeys();
   if (!keys.length) return null;
@@ -485,7 +491,7 @@ async function geminiChat(messages, maxTokens, grounded = false) {
   let attempts = 0;
   let last;
   for (const key of keys) {
-    for (const model of geminiModels()) {
+    for (const model of (grounded ? geminiSearchModels() : geminiModels())) {
       if (attempts >= 3) break;
       attempts++;
       try {
@@ -1287,29 +1293,47 @@ function needsLiveInfo(text) {
 }
 
 async function searchAnswer(messages, maxTokens) {
+  const errors = [];
+  searchAnswer.degraded = false;
+  searchAnswer.lastError = '';
+
   if (geminiKeys().length) {
     try {
       const text = extractText(await geminiChat(messages, maxTokens, true));
       if (text && text.trim()) return text.replace(/\[\d+\]/g, '').trim();
+      errors.push('Gemini : réponse vide');
     } catch (error) {
       console.error('Recherche Gemini en échec :', error.response?.status || error.message);
-      searchAnswer.lastError = errReason(error);
+      errors.push(`Gemini ${errReason(error)}`);
     }
+  } else {
+    errors.push('Gemini : clé absente');
   }
 
   const targets = [
-    { url: `${GEN}/v1/chat/completions`, body: { model: POLLI_SEARCH_MODEL, messages, max_tokens: maxTokens || 700 }, headers: polliHeaders() },
-    { url: POLLI_TEXT_LEGACY, body: { model: 'searchgpt', messages, max_tokens: maxTokens || 700 }, headers: {} }
+    { label: 'Pollinations', url: `${GEN}/v1/chat/completions`, body: { model: POLLI_SEARCH_MODEL, messages, max_tokens: maxTokens || 700 }, headers: polliHeaders() },
+    { label: 'Pollinations (ancien)', url: POLLI_TEXT_LEGACY, body: { model: 'searchgpt', messages, max_tokens: maxTokens || 700 }, headers: {} }
   ];
   for (const t of targets) {
     try {
       const { data } = await axios.post(t.url, t.body, { timeout: 50000, headers: t.headers });
       const text = extractText(data);
       if (typeof text === 'string' && text.trim()) return text.replace(/\[\d+\]/g, '').trim();
+      errors.push(`${t.label} : réponse vide`);
     } catch (error) {
       console.error('Recherche web en échec :', error.response?.status || error.message);
-      searchAnswer.lastError = errReason(error);
+      errors.push(`${t.label} ${errReason(error)}`);
     }
+  }
+
+  searchAnswer.lastError = errors.join(' · ');
+
+  // Dernier recours : on répond quand même, sans le web, en le disant clairement
+  const flat = messages.map(m => `${m.role === 'system' ? '' : (m.role === 'user' ? 'Utilisateur : ' : 'Assistant : ')}${m.content}`).join('\n');
+  const plain = await runEngines({ flat, messages, cid: `lumin-live-${Date.now()}`, maxTokens });
+  if (plain) {
+    searchAnswer.degraded = true;
+    return `ℹ️ Je n'ai pas accès au web en direct pour le moment, voici ce que je sais (ça peut être dépassé) :\n${plain}`;
   }
   return null;
 }
@@ -1790,7 +1814,8 @@ module.exports = {
         ], 800);
         if (!answer) return say('❌ La recherche en direct est indisponible pour le moment 🙏' + (debug && searchAnswer.lastError ? `\n🔧 ${searchAnswer.lastError}` : ''));
 
-        const finalText = limitReply(cleanMarkdown(answer), 1100);
+        let finalText = limitReply(cleanMarkdown(answer), 1100);
+        if (debug && searchAnswer.degraded && searchAnswer.lastError) finalText += `\n🔧 ${searchAnswer.lastError}`;
         store.addHistory(senderId, 'user', query);
         store.addHistory(senderId, 'bot', finalText);
         for (const chunk of splitText(finalText, MAX_REPLY_CHARS)) await say(chunk);
