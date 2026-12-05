@@ -61,6 +61,7 @@ const WELCOME = [
   '🎞️ tiktok [mot] : une vidéo TikTok',
   '🖌️ envoie une image puis écris “modifie…” : je retouche ta photo',
   '🔎 recherche [sujet] : infos en temps réel sur le web',
+  '🌟 gemini [question] : IA + recherche Google en direct · gemini image [idée]',
   '🌍 météo [ville] · taux 100 usd en cdf · crypto bitcoin',
   '👁️ envoie une image : je la décris',
   '🧠 pose-moi n’importe quelle question',
@@ -396,12 +397,39 @@ async function transcribeAudio(url) {
 //   GEMINI_API_KEY_GPT4 (principale), GEMINI_API_KEY_FALLBACK (secours), GEMINI_API_KEY (au choix)
 //   GEMINI_MODELS (facultatif) : modèles séparés par des virgules
 const geminiKeys = () =>
-  [process.env.GEMINI_API_KEY_GPT4, process.env.GEMINI_API_KEY_FALLBACK, process.env.GEMINI_API_KEY]
+  [process.env.GEMINI_API_KEY_GPT4, process.env.GEMINI_API_KEY_FALLBACK, process.env.GEMINI_API_KEY, process.env.GEMINI_KEY, process.env.GOOGLE_API_KEY]
     .map(k => String(k || '').trim())
     .filter((k, i, a) => k.length > 20 && !/ta[_ ]cl[ée]|cl[ée] api/i.test(k) && a.indexOf(k) === i);
 const geminiModels = () =>
-  (process.env.GEMINI_MODELS || 'gemini-3.1-flash-lite,gemini-3.1-flash-lite-preview,gemini-3.5-flash-lite,gemini-2.5-flash-lite')
+  (process.env.GEMINI_MODELS || 'gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite,gemini-3.1-flash-lite-preview')
     .split(',').map(m => m.trim()).filter(Boolean);
+
+// Gemini 3 : "thinkingLevel" (low = le plus bas valable partout). Gemini 2.x : "thinkingBudget" à 0.
+function geminiThinking(model) {
+  return /^gemini-2\./.test(String(model)) ? { thinkingBudget: 0 } : { thinkingLevel: 'low' };
+}
+
+// Un seul endroit pour appeler Gemini. Si le modèle refuse le réglage de réflexion (400), on réessaie sans.
+async function geminiCall(model, key, body, { timeout = 40000, maxBodyLength, thinking = true } = {}) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  const cfg = { headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, timeout };
+  if (maxBodyLength) cfg.maxBodyLength = maxBodyLength;
+
+  const gen = { ...(body.generationConfig || {}) };
+  if (thinking) gen.thinkingConfig = geminiThinking(model);
+  // La réflexion de Gemini 3 consomme aussi des "tokens de sortie" : on garde de la marge
+  if (gen.maxOutputTokens && /^gemini-3/.test(model)) gen.maxOutputTokens += 500;
+
+  try {
+    return await axios.post(url, { ...body, generationConfig: gen }, cfg);
+  } catch (error) {
+    if (error.response?.status === 400 && gen.thinkingConfig) {
+      const { thinkingConfig, ...rest } = gen;
+      return axios.post(url, { ...body, generationConfig: rest }, cfg);
+    }
+    throw error;
+  }
+}
 
 async function geminiVision(img, question) {
   const keys = geminiKeys();
@@ -419,20 +447,21 @@ async function geminiVision(img, question) {
       if (attempts >= 4) break; // chaque tentative renvoie l'image en base64
       attempts++;
       try {
-        const { data } = await axios.post(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        const { data } = await geminiCall(
+          model, key,
           {
             systemInstruction: { parts: [{ text: system }] },
             contents: [{ role: 'user', parts: [{ text: question }, { inline_data: { mime_type: mimeType, data: b64 } }] }],
-            generationConfig: { temperature: 0.2, maxOutputTokens: 1200, thinkingConfig: { thinkingBudget: 0 } }
+            generationConfig: { temperature: 0.2, maxOutputTokens: 1200 }
           },
-          { headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, timeout: 25000, maxBodyLength: 8 * 1024 * 1024 }
+          { timeout: 25000, maxBodyLength: 8 * 1024 * 1024 }
         );
         const text = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
         if (text.length > 1) return text;
       } catch (error) {
         geminiVision.lastError = errReason(error);
         console.error(`Gemini ${model} en échec :`, error.response?.status || error.message);
+        if ([401, 403].includes(error.response?.status)) break; // clé refusée : on passe à la clé suivante
       }
     }
   }
@@ -444,9 +473,13 @@ async function geminiChat(messages, maxTokens, grounded = false) {
   const keys = geminiKeys();
   if (!keys.length) throw new Error('pas de clé Gemini');
   const system = messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
-  const contents = messages
-    .filter(m => m.role !== 'system')
-    .map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: String(m.content) }] }));
+  const contents = [];
+  for (const m of messages.filter(x => x.role !== 'system')) {
+    const role = m.role === 'assistant' ? 'model' : 'user';
+    const prev = contents[contents.length - 1];
+    if (prev && prev.role === role) prev.parts[0].text += '\n' + String(m.content);
+    else contents.push({ role, parts: [{ text: String(m.content) }] });
+  }
   while (contents.length && contents[0].role === 'model') contents.shift();
 
   let attempts = 0;
@@ -458,20 +491,17 @@ async function geminiChat(messages, maxTokens, grounded = false) {
       try {
         const body = {
           contents,
-          generationConfig: { temperature: 0.8, maxOutputTokens: maxTokens || 700, thinkingConfig: { thinkingBudget: 0 } }
+          generationConfig: { temperature: 0.8, maxOutputTokens: maxTokens || 700 }
         };
         if (system) body.systemInstruction = { parts: [{ text: system }] };
         if (grounded) body.tools = [{ google_search: {} }];
-        const { data } = await axios.post(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-          body,
-          { headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, timeout: 40000 }
-        );
+        const { data } = await geminiCall(model, key, body, { timeout: 40000 });
         const text = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
         if (text) return data;
       } catch (error) {
         last = error;
         console.error(`Gemini chat ${model} en échec :`, error.response?.status || error.message);
+        if ([401, 403].includes(error.response?.status)) break; // clé refusée : on passe à la clé suivante
       }
     }
   }
@@ -482,9 +512,10 @@ async function geminiChat(messages, maxTokens, grounded = false) {
 async function geminiImage(prompt, srcImg) {
   const keys = geminiKeys();
   if (!keys.length) return null;
-  const models = (process.env.GEMINI_IMAGE_MODELS || 'gemini-3.1-flash-lite-image,gemini-3.1-flash-image')
+  const models = (process.env.GEMINI_IMAGE_MODELS || 'gemini-3.1-flash-lite-image,gemini-3.1-flash-image,gemini-nano-banana-2.1')
     .split(',').map(m => m.trim()).filter(Boolean);
-  const parts = [{ text: String(prompt).slice(0, 800) }];
+  // Sans consigne claire, Gemini répond parfois par du texte : on lui demande explicitement une image
+  const parts = [{ text: srcImg ? String(prompt).slice(0, 800) : `Create a beautiful, detailed, high-quality image: ${String(prompt).slice(0, 800)}` }];
   if (srcImg) parts.push({ inline_data: { mime_type: srcImg.mime || 'image/jpeg', data: srcImg.buffer.toString('base64') } });
 
   let attempts = 0;
@@ -493,10 +524,10 @@ async function geminiImage(prompt, srcImg) {
       if (attempts >= 3) break;
       attempts++;
       try {
-        const { data } = await axios.post(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        const { data } = await geminiCall(
+          model, key,
           { contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'] } },
-          { headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, timeout: 90000, maxBodyLength: 8 * 1024 * 1024 }
+          { timeout: 90000, maxBodyLength: 8 * 1024 * 1024, thinking: false }
         );
         const out = (data?.candidates?.[0]?.content?.parts || []).find(x => (x.inlineData || x.inline_data)?.data);
         if (out) {
@@ -506,6 +537,7 @@ async function geminiImage(prompt, srcImg) {
       } catch (error) {
         geminiImage.lastError = errReason(error);
         console.error(`Gemini image ${model} en échec :`, error.response?.status || error.message);
+        if ([401, 403].includes(error.response?.status)) break; // clé refusée : on passe à la clé suivante
       }
     }
   }
@@ -1251,7 +1283,7 @@ const POLLI_SEARCH_MODEL = process.env.POLLI_SEARCH_MODEL || 'gemini-search';
 
 function needsLiveInfo(text) {
   const t = String(text).toLowerCase();
-  return /actu|actualit|nouvelle|news|info(?:s)? du jour|aujourd'?hui|ce soir|cette semaine|ce mois|hier|demain|r[ée]cent|dernier|derni[èe]re|en ce moment|maintenant|d[ée]j[àa] sorti|qu'?est[- ]ce qui (?:se passe|s'est pass)|[ée]v[èe]nement|r[ée]sultat|score|match|classement|champion|[ée]lection|pr[ée]sident|gouvernement|guerre|m[ée]t[ée]o|prix|cours du|taux|sortie|concert|festival|2025|2026|2027/.test(t);
+  return /actu|actualit|nouvelle|news|info(?:s)? du jour|aujourd'?hui|ce soir|cette semaine|ce mois|hier|demain|r[ée]cent|dernier|derni[èe]re|en ce moment|maintenant|d[ée]j[àa] sorti|qu'?est[- ]ce qui (?:se passe|s'est pass)|[ée]v[èe]nement|r[ée]sultat|score|match|classement|champion|[ée]lection|pr[ée]sident|gouvernement|guerre|m[ée]t[ée]o|prix|cours du|taux|sortie|concert|festival|2025|2026|2027|internet|google|sur le web|en ligne|recherche/.test(t);
 }
 
 async function searchAnswer(messages, maxTokens) {
@@ -1781,10 +1813,10 @@ module.exports = {
         ['Météo Open-Meteo', () => axios.get('https://geocoding-api.open-meteo.com/v1/search', { params: { name: 'Kinshasa', count: 1 }, timeout: 20000 })],
         ['Météo wttr.in', () => axios.get('https://wttr.in/Kinshasa', { params: { format: 'j1' }, timeout: 25000, headers: { 'User-Agent': 'curl/8.0' } })],
         ['Taux de change', () => axios.get('https://open.er-api.com/v6/latest/USD', { timeout: 20000 })],
-        ...(geminiKeys().length ? [['Gemini (vision)', () => axios.post(
-          `https://generativelanguage.googleapis.com/v1beta/models/${geminiModels()[0]}:generateContent`,
+        ...(geminiKeys().length ? [['Gemini (vision)', () => geminiCall(
+          geminiModels()[0], geminiKeys()[0],
           { contents: [{ role: 'user', parts: [{ text: 'Dis juste ok' }] }], generationConfig: { maxOutputTokens: 10 } },
-          { headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiKeys()[0] }, timeout: 25000 }
+          { timeout: 25000 }
         )]] : []),
         ['Paroles', () => axios.get(LYRICS_API, { params: { song: 'hello adele' }, timeout: 25000 })],
         ['Modification d\'image', async () => {
@@ -1984,6 +2016,24 @@ module.exports = {
     if (word === 'crypto') {
       const id = COINS[restText.toLowerCase()];
       return id ? doCrypto(id) : say('🪙 Exemple : crypto bitcoin (dispo : bitcoin, ethereum, solana, bnb, xrp, doge, usdt, cardano, tron, litecoin, ton)');
+    }
+    if (['gemini', 'gem'].includes(word)) {
+      if (!geminiKeys().length) {
+        return say('❌ Clé Gemini manquante : ajoute GEMINI_API_KEY dans les variables Render (clé gratuite sur aistudio.google.com/apikey) 🔑');
+      }
+      if (!restText) {
+        return say([
+          '🌟 LUMIN GEMINI AI',
+          '',
+          '🧠 gemini Bonjour Lumin : discute et cherche sur le web en direct',
+          '🎨 gemini image Un paysage futuriste : crée une image',
+          '',
+          '⚡ Tu peux aussi me parler normalement, j’utilise Gemini automatiquement.'
+        ].join('\n'));
+      }
+      const g = restText.match(/^(?:image|img|imagine|dessine)\s+(.+)$/i);
+      if (g) return doImagine(g[1], '🎨 | LUMIN GEMINI crée ton image...');
+      return doWeb(restText, '🧠 | LUMIN GEMINI réfléchit...');
     }
     if (['recherche', 'search'].includes(word) && restText) return doWeb(restText);
     if (['actu', 'actus', 'actualite', 'actualité', 'actualites', 'actualités', 'news'].includes(word)) {
