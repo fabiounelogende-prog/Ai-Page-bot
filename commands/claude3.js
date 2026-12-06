@@ -63,7 +63,7 @@ const WELCOME = [
   '🔎 recherche [sujet] : infos en temps réel sur le web',
   '🌟 gemini [question] : IA + recherche Google en direct · gemini image [idée]',
   '🌍 météo [ville] · taux 100 usd en cdf · crypto bitcoin',
-  '👁️ envoie une image : je la décris',
+  '👁️ envoie une image : je la regarde, puis pose-moi des questions dessus',
   '🧠 pose-moi n’importe quelle question',
   '🧹 reset : j’efface la mémoire',
   '',
@@ -437,15 +437,35 @@ const geminiSearchModels = () =>
   (process.env.GEMINI_SEARCH_MODELS || 'gemini-3.8-flash,gemini-2.5-flash,gemini-2.5-flash-lite')
     .split(',').map(m => m.trim()).filter(Boolean);
 
-async function geminiVision(img, question) {
+// 👁️ Consigne de vision : Lumin VOIT vraiment l'image, connaît l'utilisateur, l'historique
+// et sa description précédente (pour ne jamais se répéter)
+function visionSystem(ctx = {}) {
+  return [
+    `Tu es "${BOT_NAME}", créé par "${CREATOR}". Tu VOIS réellement l'image jointe : base-toi uniquement sur ce qui est visible, n'invente rien. Si un détail est flou ou illisible, dis-le.`,
+    ctx.name ? `Prénom de l'utilisateur : ${ctx.name}.` : '',
+    ctx.history ? `Conversation récente :\n${ctx.history}` : '',
+    ctx.lastDesc ? `Ta description précédente de CETTE image (NE LA RÉPÈTE PAS, réponds seulement à la nouvelle question ou apporte du nouveau) : ${ctx.lastDesc}` : '',
+    `Réponds précisément à la question, sans la recopier. Français naturel, ton pote, 1-2 emojis, 2 à 6 lignes (plus si on demande des détails), sans markdown ni lien.`
+  ].filter(Boolean).join('\n');
+}
+
+// Question de suivi sur l'image récente ("que dit le texte sur la photo ?", "quelle couleur ?"...)
+function detectImageFollowup(text) {
+  const t = String(text).toLowerCase().replace(/[’`]/g, "'").trim();
+  if (!t || t.length > 120) return false;
+  // Une demande de création n'est pas une question sur l'image
+  if (/^(?:dessine|g[ée]n[èe]re|cr[ée]e|fabrique|imagine|fais)\b/.test(t)) return false;
+  return /\b(image|photo|capture|screenshot|dessus|dedans|cette pic)\b/.test(t) ||
+    /\b(que dit|que vois-tu|lis |traduis|combien (?:de|y a)|quelle couleur|qui est (?:sur|dans)|c'est quoi (?:ça|ce|cet))\b/.test(t);
+}
+
+async function geminiVision(img, question, ctx = {}) {
   const keys = geminiKeys();
   if (!keys.length) return null;
 
   const mimeType = ['image/png', 'image/webp', 'image/jpeg', 'image/gif'].includes(img.mime) ? img.mime : 'image/jpeg';
   const b64 = img.buffer.toString('base64');
-  const system =
-    `Tu es "${BOT_NAME}", créé par "${CREATOR}". Analyse cette image avec exactitude (zéro hallucination). ` +
-    `Réponds en français naturel et précis, en 4 à 8 lignes maximum sauf si on demande plus de détails, sans lien URL ni markdown.`;
+  const system = visionSystem(ctx);
 
   let attempts = 0;
   for (const key of keys) {
@@ -550,20 +570,24 @@ async function geminiImage(prompt, srcImg) {
   return null;
 }
 
-// 👁️ Vision
-async function analyzeImage(imageUrl, question) {
-  const q = question || 'Décris cette image clairement, en français.';
+// 👁️ Vision (avec contexte : prénom, historique, description précédente)
+async function analyzeImage(imageUrl, question, ctx = {}) {
+  const q = question || 'Que vois-tu sur cette image ? Décris l\'essentiel.';
   const img = await downloadBuffer(imageUrl, 30000);
 
   // 1) Gemini (si une clé est définie sur Render), 2) Pollinations en secours
-  const gem = await geminiVision(img, q);
+  const gem = await geminiVision(img, q, ctx);
   if (gem) return gem;
 
   const content = [
     { type: 'text', text: q },
     { type: 'image_url', image_url: { url: `data:${img.mime};base64,${img.buffer.toString('base64')}` } }
   ];
-  const body = { model: POLLI_MODEL, messages: [{ role: 'user', content }], max_tokens: 700 };
+  const body = {
+    model: POLLI_MODEL,
+    messages: [{ role: 'system', content: visionSystem(ctx) }, { role: 'user', content }],
+    max_tokens: 700
+  };
 
   const targets = [
     { url: `${GEN}/v1/chat/completions`, headers: polliHeaders() },
@@ -1622,14 +1646,24 @@ module.exports = {
       if (!ok) await say('❌ Impossible de générer la voix pour le moment 🙏');
     };
 
+    // 👁️ Vision connectée à l'IA : prénom, historique, description précédente
     const doVision = async (imageUrl, question, intro) => {
-      await say(intro || '👁️ Analyse de l\'image en cours...');
+      const user = store.getUser(senderId);
+      const entry = lastImages.get(senderId);
+      const same = entry && entry.url === imageUrl;
+      const ctx = {
+        name: displayName(user),
+        history: historyLines(user, 800).map(h => `${h.role === 'user' ? 'Utilisateur' : 'Lumin'} : ${h.text}`).join('\n'),
+        lastDesc: same ? entry.desc || '' : ''
+      };
+      await say(intro || '👁️ Je regarde ton image...');
       try {
-        const description = limitReply(cleanMarkdown(await media.analyzeImage(imageUrl, question)), 1500);
+        const description = limitReply(cleanMarkdown(await media.analyzeImage(imageUrl, question, ctx)), 1500);
+        if (same) { entry.desc = description.slice(0, 600); entry.at = Date.now(); }
         store.addHistory(senderId, 'user', `[Image envoyée]${question ? ' ' + question : ''}`);
         store.addHistory(senderId, 'bot', description);
         for (const chunk of splitText(description, MAX_REPLY_CHARS)) await say(chunk);
-        if (store.getUser(senderId).voice) await speak(description);
+        if (user.voice) await speak(description);
       } catch (error) {
         console.error('Erreur vision :', error.response?.data || error.message);
         await say('❌ Impossible d\'analyser cette image 🙏' + why(error) + (debug && geminiVision.lastError ? `\n🔧 Gemini : ${geminiVision.lastError}` : ''));
@@ -2084,6 +2118,9 @@ module.exports = {
 
     // 🖌️ Il vient d'envoyer une image et demande de la modifier
     if (recentImage() && detectEditIntent(text)) return doEdit(recentImage(), text);
+
+    // 👁️ Question de suivi sur l'image récente : on repart vers la vraie image
+    if (recentImage() && detectImageFollowup(text)) return doVision(recentImage(), text);
 
     const runAction = async (kind, arg, intro) => {
       switch (kind) {
