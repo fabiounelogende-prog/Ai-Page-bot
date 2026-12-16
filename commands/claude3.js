@@ -205,16 +205,7 @@ const store = { getUser, addHistory, clearHistory, save };
 // ===================== MÉDIAS =====================
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-// Affiche aussi le message renvoyé par l'API (ex : "API key not valid")
-const errReason = e => {
-  const d = e?.response?.data;
-  let msg = d?.error?.message || '';
-  if (!msg && Buffer.isBuffer(d)) {
-    try { msg = JSON.parse(d.toString()).error?.message || ''; } catch { /* pas du JSON */ }
-  }
-  const base = e?.response?.status ? `HTTP ${e.response.status}` : e?.code || e?.message || 'erreur';
-  return String(msg ? `${base} ${msg}` : base).slice(0, 160);
-};
+const errReason = e => String(e?.response?.status ? `HTTP ${e.response.status}` : e?.code || e?.message || 'erreur').slice(0, 80);
 const polliHeaders = () => (POLLI_KEY ? { Authorization: `Bearer ${POLLI_KEY}` } : {});
 const keyParam = () => (POLLI_KEY ? `&key=${encodeURIComponent(POLLI_KEY)}` : '');
 
@@ -408,16 +399,11 @@ async function transcribeAudio(url) {
 //   GEMINI_MODELS (facultatif) : modèles séparés par des virgules
 const geminiKeys = () =>
   [process.env.GEMINI_API_KEY_GPT4, process.env.GEMINI_API_KEY_FALLBACK, process.env.GEMINI_API_KEY, process.env.GEMINI_KEY, process.env.GOOGLE_API_KEY]
-    .map(k => String(k || '').replace(/^["']|["']$/g, '').trim())
+    .map(k => String(k || '').trim())
     .filter((k, i, a) => k.length > 20 && !/ta[_ ]cl[ée]|cl[ée] api/i.test(k) && a.indexOf(k) === i);
-// Nettoie une liste de modèles venant de Render : guillemets, espaces, préfixe "models/" retirés
-const parseModels = (value, fallback) =>
-  String(value || fallback).split(',')
-    .map(m => m.trim().replace(/^["']|["']$/g, '').replace(/^models\//, '').trim())
-    .filter(m => /^[a-z0-9][a-z0-9._-]*$/i.test(m));
-
 const geminiModels = () =>
-  parseModels(process.env.GEMINI_MODELS, 'gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite,gemini-3.1-flash-lite-preview');
+  (process.env.GEMINI_MODELS || 'gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite,gemini-3.1-flash-lite-preview')
+    .split(',').map(m => m.trim()).filter(Boolean);
 
 // Gemini 3 : "thinkingLevel" (low = le plus bas valable partout). Gemini 2.x : "thinkingBudget" à 0.
 function geminiThinking(model) {
@@ -449,7 +435,8 @@ async function geminiCall(model, key, body, { timeout = 40000, maxBodyLength, th
 // Recherche Google (grounding) : sur Gemini 3, elle demande un compte avec facturation activée.
 // On essaie donc aussi des modèles 2.5. Modifiable avec GEMINI_SEARCH_MODELS.
 const geminiSearchModels = () =>
-  parseModels(process.env.GEMINI_SEARCH_MODELS, 'gemini-3.8-flash,gemini-2.5-flash,gemini-2.5-flash-lite');
+  (process.env.GEMINI_SEARCH_MODELS || 'gemini-3.8-flash,gemini-2.5-flash,gemini-2.5-flash-lite')
+    .split(',').map(m => m.trim()).filter(Boolean);
 
 // 👁️ Consigne de vision : Lumin VOIT vraiment l'image, connaît l'utilisateur, l'historique
 // et sa description précédente (pour ne jamais se répéter)
@@ -500,7 +487,7 @@ async function geminiVision(img, question, ctx = {}) {
         if (text.length > 1) return text;
       } catch (error) {
         geminiVision.lastError = errReason(error);
-        console.error(`Gemini ${model} en échec :`, errReason(error));
+        console.error(`Gemini ${model} en échec :`, error.response?.status || error.message);
         if ([401, 403].includes(error.response?.status)) break; // clé refusée : on passe à la clé suivante
       }
     }
@@ -540,7 +527,7 @@ async function geminiChat(messages, maxTokens, grounded = false) {
         if (text) return data;
       } catch (error) {
         last = error;
-        console.error(`Gemini chat ${model} en échec :`, errReason(error));
+        console.error(`Gemini chat ${model} en échec :`, error.response?.status || error.message);
         if ([401, 403].includes(error.response?.status)) break; // clé refusée : on passe à la clé suivante
       }
     }
@@ -552,7 +539,8 @@ async function geminiChat(messages, maxTokens, grounded = false) {
 async function geminiImage(prompt, srcImg) {
   const keys = geminiKeys();
   if (!keys.length) return null;
-  const models = parseModels(process.env.GEMINI_IMAGE_MODELS, 'gemini-3.1-flash-lite-image,gemini-3.1-flash-image,gemini-nano-banana-2.1');
+  const models = (process.env.GEMINI_IMAGE_MODELS || 'gemini-3.1-flash-lite-image,gemini-3.1-flash-image,gemini-nano-banana-2.1')
+    .split(',').map(m => m.trim()).filter(Boolean);
   // Sans consigne claire, Gemini répond parfois par du texte : on lui demande explicitement une image
   const parts = [{ text: srcImg ? String(prompt).slice(0, 800) : `Create a beautiful, detailed, high-quality image: ${String(prompt).slice(0, 800)}` }];
   if (srcImg) parts.push({ inline_data: { mime_type: srcImg.mime || 'image/jpeg', data: srcImg.buffer.toString('base64') } });
@@ -575,7 +563,7 @@ async function geminiImage(prompt, srcImg) {
         }
       } catch (error) {
         geminiImage.lastError = errReason(error);
-        console.error(`Gemini image ${model} en échec :`, errReason(error));
+        console.error(`Gemini image ${model} en échec :`, error.response?.status || error.message);
         if ([401, 403].includes(error.response?.status)) break; // clé refusée : on passe à la clé suivante
       }
     }
@@ -1315,7 +1303,7 @@ async function runEngines(input) {
       if (data?.status === false || typeof text !== 'string' || !text.trim()) throw new Error('réponse vide');
       return text.trim();
     } catch (error) {
-      console.error(`Moteur ${engine.name} en échec :`, errReason(error));
+      console.error(`Moteur ${engine.name} en échec :`, error.response?.status || error.message);
     }
   }
   return null;
@@ -1329,8 +1317,6 @@ function needsLiveInfo(text) {
   return /actu|actualit|nouvelle|news|info(?:s)? du jour|aujourd'?hui|ce soir|cette semaine|ce mois|hier|demain|r[ée]cent|dernier|derni[èe]re|en ce moment|maintenant|d[ée]j[àa] sorti|qu'?est[- ]ce qui (?:se passe|s'est pass)|[ée]v[èe]nement|r[ée]sultat|score|match|classement|champion|[ée]lection|pr[ée]sident|gouvernement|guerre|m[ée]t[ée]o|prix|cours du|taux|sortie|concert|festival|2025|2026|2027|internet|google|sur le web|en ligne|recherche/.test(t);
 }
 
-// Recherche web : Gemini (Google Search), puis Pollinations.
-// Si tout échoue, on renvoie null (pas de réponse inventée) et on garde la raison dans lastError.
 async function searchAnswer(messages, maxTokens) {
   const errors = [];
   searchAnswer.degraded = false;
@@ -1342,7 +1328,7 @@ async function searchAnswer(messages, maxTokens) {
       if (text && text.trim()) return text.replace(/\[\d+\]/g, '').trim();
       errors.push('Gemini : réponse vide');
     } catch (error) {
-      console.error('Recherche Gemini en échec :', errReason(error));
+      console.error('Recherche Gemini en échec :', error.response?.status || error.message);
       errors.push(`Gemini ${errReason(error)}`);
     }
   } else {
@@ -1350,7 +1336,8 @@ async function searchAnswer(messages, maxTokens) {
   }
 
   const targets = [
-    { label: 'Pollinations', url: `${GEN}/v1/chat/completions`, body: { model: POLLI_SEARCH_MODEL, messages, max_tokens: maxTokens || 700 }, headers: polliHeaders() }
+    { label: 'Pollinations', url: `${GEN}/v1/chat/completions`, body: { model: POLLI_SEARCH_MODEL, messages, max_tokens: maxTokens || 700 }, headers: polliHeaders() },
+    { label: 'Pollinations (ancien)', url: POLLI_TEXT_LEGACY, body: { model: 'searchgpt', messages, max_tokens: maxTokens || 700 }, headers: {} }
   ];
   for (const t of targets) {
     try {
@@ -1359,13 +1346,20 @@ async function searchAnswer(messages, maxTokens) {
       if (typeof text === 'string' && text.trim()) return text.replace(/\[\d+\]/g, '').trim();
       errors.push(`${t.label} : réponse vide`);
     } catch (error) {
-      console.error('Recherche web en échec :', errReason(error));
+      console.error('Recherche web en échec :', error.response?.status || error.message);
       errors.push(`${t.label} ${errReason(error)}`);
     }
   }
 
   searchAnswer.lastError = errors.join(' · ');
-  searchAnswer.degraded = true;
+
+  // Dernier recours : on répond quand même, sans le web, en le disant clairement
+  const flat = messages.map(m => `${m.role === 'system' ? '' : (m.role === 'user' ? 'Utilisateur : ' : 'Assistant : ')}${m.content}`).join('\n');
+  const plain = await runEngines({ flat, messages, cid: `lumin-live-${Date.now()}`, maxTokens });
+  if (plain) {
+    searchAnswer.degraded = true;
+    return `ℹ️ Je n'ai pas accès au web en direct pour le moment, voici ce que je sais (ça peut être dépassé) :\n${plain}`;
+  }
   return null;
 }
 
@@ -1575,13 +1569,26 @@ module.exports = {
 
   async execute(senderId, args, pageAccessToken, sendMessage, event) {
     let text = args.join(' ').trim();
+    const replyTo = event?.message?.mid ? { mid: event.message.mid } : null;
     const isAdmin = ADMIN_IDS.includes(String(senderId));
     const debug = isAdmin || ADMIN_IDS.length === 0; // sans ADMIN_IDS, la raison des erreurs s'affiche pour tous
     const why = e => (debug ? `\n🔧 ${errReason(e)}` : '');
+    let firstSent = false;
     let voiceIn = false;
 
-    // Texte en petites capitales (Messenger refuse "reply_to" sur cette page : on envoie sans)
-    const say = async msg => sendMessage(senderId, { text: toSmallCaps(msg) }, pageAccessToken);
+    // Texte en petites capitales ; le premier message répond au message de l'utilisateur.
+    // Si sendMessage ne renvoie rien (undefined), on considère que c'est envoyé : pas de doublon.
+    const say = async msg => {
+      const message = { text: toSmallCaps(msg) };
+      if (replyTo && !firstSent) {
+        firstSent = true;
+        const sent = await sendMessage(senderId, { ...message, reply_to: replyTo }, pageAccessToken);
+        if (sent === null || sent === false) return sendMessage(senderId, message, pageAccessToken);
+        return sent;
+      }
+      firstSent = true;
+      return sendMessage(senderId, message, pageAccessToken);
+    };
 
     const sendFile = file => sendAttachment(senderId, file, pageAccessToken);
     const imageFile = img => ({ type: 'image', buffer: img.buffer, mime: img.mime, filename: 'lumin.jpg' });
@@ -1842,7 +1849,8 @@ module.exports = {
         ], 800);
         if (!answer) return say('❌ La recherche en direct est indisponible pour le moment 🙏' + (debug && searchAnswer.lastError ? `\n🔧 ${searchAnswer.lastError}` : ''));
 
-        const finalText = limitReply(cleanMarkdown(answer), 1100);
+        let finalText = limitReply(cleanMarkdown(answer), 1100);
+        if (debug && searchAnswer.degraded && searchAnswer.lastError) finalText += `\n🔧 ${searchAnswer.lastError}`;
         store.addHistory(senderId, 'user', query);
         store.addHistory(senderId, 'bot', finalText);
         for (const chunk of splitText(finalText, MAX_REPLY_CHARS)) await say(chunk);
