@@ -396,10 +396,14 @@ async function transcribeAudio(url) {
 // 👁️ Vision Gemini : clés lues dans l'environnement Render (jamais écrites dans le code)
 //   GEMINI_API_KEY_GPT4 (principale), GEMINI_API_KEY_FALLBACK (secours), GEMINI_API_KEY (au choix)
 //   GEMINI_MODELS (facultatif) : modèles séparés par des virgules
-const geminiKeys = () =>
-  [process.env.GEMINI_API_KEY_GPT4, process.env.GEMINI_API_KEY_FALLBACK, process.env.GEMINI_API_KEY, process.env.GEMINI_KEY, process.env.GOOGLE_API_KEY]
+// UN SEUL TOKEN : GEMINI_API_KEY_GPT4 sert pour la vision, le chat, la recherche et les images.
+// (si elle est absente, on prend GEMINI_API_KEY ou GEMINI_KEY ou GOOGLE_API_KEY, toujours une seule clé)
+const geminiKeys = () => {
+  const key = [process.env.GEMINI_API_KEY_GPT4, process.env.GEMINI_API_KEY, process.env.GEMINI_KEY, process.env.GOOGLE_API_KEY]
     .map(k => String(k || '').trim())
-    .filter((k, i, a) => k.length > 20 && !/ta[_ ]cl[ée]|cl[ée] api/i.test(k) && a.indexOf(k) === i);
+    .find(k => k.length > 20 && !/ta[_ ]cl[ée]|cl[ée] api/i.test(k));
+  return key ? [key] : [];
+};
 const geminiModels = () =>
   (process.env.GEMINI_MODELS || 'gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite,gemini-3.1-flash-lite-preview')
     .split(',').map(m => m.trim()).filter(Boolean);
@@ -444,6 +448,7 @@ function visionSystem(ctx = {}) {
     `Tu es "${BOT_NAME}", créé par "${CREATOR}". Tu VOIS réellement l'image jointe : base-toi uniquement sur ce qui est visible, n'invente rien. Si un détail est flou ou illisible, dis-le.`,
     ctx.name ? `Prénom de l'utilisateur : ${ctx.name}.` : '',
     ctx.history ? `Conversation récente :\n${ctx.history}` : '',
+    `Date et heure actuelles à Kinshasa : ${getTime()}. Tu as accès à la recherche Google en direct : si l'image montre quelque chose dont l'info peut avoir changé (personne publique, produit, prix, lieu, match, actualité, événement), vérifie sur le web et donne l'info la plus récente, avec sa date.`,
     ctx.lastDesc ? `Ta description précédente de CETTE image (NE LA RÉPÈTE PAS, réponds seulement à la nouvelle question ou apporte du nouveau) : ${ctx.lastDesc}` : '',
     `Réponds précisément à la question, sans la recopier. Français naturel, ton pote, 1-2 emojis, 2 à 6 lignes (plus si on demande des détails), sans markdown ni lien.`
   ].filter(Boolean).join('\n');
@@ -466,29 +471,35 @@ async function geminiVision(img, question, ctx = {}) {
   const mimeType = ['image/png', 'image/webp', 'image/jpeg', 'image/gif'].includes(img.mime) ? img.mime : 'image/jpeg';
   const b64 = img.buffer.toString('base64');
   const system = visionSystem(ctx);
+  const body = grounded => ({
+    systemInstruction: { parts: [{ text: system }] },
+    contents: [{ role: 'user', parts: [{ text: question }, { inline_data: { mime_type: mimeType, data: b64 } }] }],
+    generationConfig: { temperature: 0.2, maxOutputTokens: 1200 },
+    ...(grounded ? { tools: [{ google_search: {} }] } : {})
+  });
 
+  // 1) avec recherche Google en direct (temps réel), 2) sans, si le compte ne la permet pas
+  const plan = [
+    ...geminiSearchModels().slice(0, 2).map(model => ({ model, grounded: true })),
+    ...geminiModels().slice(0, 3).map(model => ({ model, grounded: false }))
+  ];
+
+  const key = keys[0];
   let attempts = 0;
-  for (const key of keys) {
-    for (const model of geminiModels()) {
-      if (attempts >= 4) break; // chaque tentative renvoie l'image en base64
-      attempts++;
-      try {
-        const { data } = await geminiCall(
-          model, key,
-          {
-            systemInstruction: { parts: [{ text: system }] },
-            contents: [{ role: 'user', parts: [{ text: question }, { inline_data: { mime_type: mimeType, data: b64 } }] }],
-            generationConfig: { temperature: 0.2, maxOutputTokens: 1200 }
-          },
-          { timeout: 25000, maxBodyLength: 8 * 1024 * 1024 }
-        );
-        const text = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
-        if (text.length > 1) return text;
-      } catch (error) {
-        geminiVision.lastError = errReason(error);
-        console.error(`Gemini ${model} en échec :`, error.response?.status || error.message);
-        if ([401, 403].includes(error.response?.status)) break; // clé refusée : on passe à la clé suivante
+  for (const step of plan) {
+    if (attempts >= 5) break; // chaque tentative renvoie l'image en base64
+    attempts++;
+    try {
+      const { data } = await geminiCall(step.model, key, body(step.grounded), { timeout: 30000, maxBodyLength: 8 * 1024 * 1024 });
+      const text = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
+      if (text.length > 1) {
+        geminiVision.live = step.grounded;
+        return text.replace(/\[\d+\]/g, '').trim();
       }
+    } catch (error) {
+      geminiVision.lastError = errReason(error);
+      console.error(`Gemini vision ${step.model}${step.grounded ? ' (web)' : ''} en échec :`, error.response?.status || error.message);
+      if ([401, 403].includes(error.response?.status) && !step.grounded) break; // clé refusée
     }
   }
   return null;
@@ -1896,7 +1907,7 @@ module.exports = {
       await say([
         '🔧 Diagnostic Lumin',
         `🔑 POLLI_KEY : ${POLLI_KEY ? 'oui' : 'NON (certains services Pollinations peuvent refuser)'}`,
-        `🔑 Clé Gemini (vision) : ${geminiKeys().length ? geminiKeys().length + ' trouvée(s)' : 'NON (GEMINI_API_KEY_GPT4 absente ou invalide sur Render)'}`,
+        `🔑 Token Gemini unique (vision, chat, image) : ${geminiKeys().length ? "OK" : 'NON (GEMINI_API_KEY_GPT4 absente ou invalide sur Render)'}`,
         `👑 ADMIN_IDS : ${ADMIN_IDS.length ? 'oui' : 'non défini'}`,
         '',
         ...lines
