@@ -24,7 +24,7 @@ const EDIT_API = 'https://azadx69x.is-a.dev/api/editor';
 const GEN = 'https://gen.pollinations.ai';
 const POLLI_TEXT_LEGACY = 'https://text.pollinations.ai/openai';
 const POLLI_IMAGE_LEGACY = 'https://image.pollinations.ai/prompt';
-const POLLI_KEY = process.env.POLLI_KEY || process.env.POLLI_TOKEN || process.env.POLLINATIONS_API_KEY || '';
+const POLLI_KEY = String(process.env.POLLI_KEY || process.env.POLLI_TOKEN || process.env.POLLINATIONS_API_KEY || '').replace(/^["']|["']$/g, '').trim();
 const POLLI_MODEL = process.env.POLLI_MODEL || 'openai';
 const POLLI_STT_MODEL = process.env.POLLI_STT_MODEL || 'whisper-large-v3';
 const VOICE = process.env.LUMIN_VOICE || 'nova'; // alloy, echo, fable, onyx, nova, shimmer
@@ -410,9 +410,14 @@ const geminiKeys = () =>
   [process.env.GEMINI_API_KEY_GPT4, process.env.GEMINI_API_KEY_FALLBACK, process.env.GEMINI_API_KEY, process.env.GEMINI_KEY, process.env.GOOGLE_API_KEY]
     .map(k => String(k || '').replace(/^["']|["']$/g, '').trim())
     .filter((k, i, a) => k.length > 20 && !/ta[_ ]cl[ée]|cl[ée] api/i.test(k) && a.indexOf(k) === i);
+// Nettoie une liste de modèles venant de Render : guillemets, espaces, préfixe "models/" retirés
+const parseModels = (value, fallback) =>
+  String(value || fallback).split(',')
+    .map(m => m.trim().replace(/^["']|["']$/g, '').replace(/^models\//, '').trim())
+    .filter(m => /^[a-z0-9][a-z0-9._-]*$/i.test(m));
+
 const geminiModels = () =>
-  (process.env.GEMINI_MODELS || 'gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite,gemini-3.1-flash-lite-preview')
-    .split(',').map(m => m.trim()).filter(Boolean);
+  parseModels(process.env.GEMINI_MODELS, 'gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite,gemini-3.1-flash-lite-preview');
 
 // Gemini 3 : "thinkingLevel" (low = le plus bas valable partout). Gemini 2.x : "thinkingBudget" à 0.
 function geminiThinking(model) {
@@ -444,8 +449,7 @@ async function geminiCall(model, key, body, { timeout = 40000, maxBodyLength, th
 // Recherche Google (grounding) : sur Gemini 3, elle demande un compte avec facturation activée.
 // On essaie donc aussi des modèles 2.5. Modifiable avec GEMINI_SEARCH_MODELS.
 const geminiSearchModels = () =>
-  (process.env.GEMINI_SEARCH_MODELS || 'gemini-3.8-flash,gemini-2.5-flash,gemini-2.5-flash-lite')
-    .split(',').map(m => m.trim()).filter(Boolean);
+  parseModels(process.env.GEMINI_SEARCH_MODELS, 'gemini-3.8-flash,gemini-2.5-flash,gemini-2.5-flash-lite');
 
 // 👁️ Consigne de vision : Lumin VOIT vraiment l'image, connaît l'utilisateur, l'historique
 // et sa description précédente (pour ne jamais se répéter)
@@ -548,8 +552,7 @@ async function geminiChat(messages, maxTokens, grounded = false) {
 async function geminiImage(prompt, srcImg) {
   const keys = geminiKeys();
   if (!keys.length) return null;
-  const models = (process.env.GEMINI_IMAGE_MODELS || 'gemini-3.1-flash-lite-image,gemini-3.1-flash-image,gemini-nano-banana-2.1')
-    .split(',').map(m => m.trim()).filter(Boolean);
+  const models = parseModels(process.env.GEMINI_IMAGE_MODELS, 'gemini-3.1-flash-lite-image,gemini-3.1-flash-image,gemini-nano-banana-2.1');
   // Sans consigne claire, Gemini répond parfois par du texte : on lui demande explicitement une image
   const parts = [{ text: srcImg ? String(prompt).slice(0, 800) : `Create a beautiful, detailed, high-quality image: ${String(prompt).slice(0, 800)}` }];
   if (srcImg) parts.push({ inline_data: { mime_type: srcImg.mime || 'image/jpeg', data: srcImg.buffer.toString('base64') } });
@@ -1572,26 +1575,13 @@ module.exports = {
 
   async execute(senderId, args, pageAccessToken, sendMessage, event) {
     let text = args.join(' ').trim();
-    const replyTo = event?.message?.mid ? { mid: event.message.mid } : null;
     const isAdmin = ADMIN_IDS.includes(String(senderId));
     const debug = isAdmin || ADMIN_IDS.length === 0; // sans ADMIN_IDS, la raison des erreurs s'affiche pour tous
     const why = e => (debug ? `\n🔧 ${errReason(e)}` : '');
-    let firstSent = false;
     let voiceIn = false;
 
-    // Texte en petites capitales ; le premier message répond au message de l'utilisateur.
-    // Si sendMessage ne renvoie rien (undefined), on considère que c'est envoyé : pas de doublon.
-    const say = async msg => {
-      const message = { text: toSmallCaps(msg) };
-      if (replyTo && !firstSent) {
-        firstSent = true;
-        const sent = await sendMessage(senderId, { ...message, reply_to: replyTo }, pageAccessToken);
-        if (sent === null || sent === false) return sendMessage(senderId, message, pageAccessToken);
-        return sent;
-      }
-      firstSent = true;
-      return sendMessage(senderId, message, pageAccessToken);
-    };
+    // Texte en petites capitales (Messenger refuse "reply_to" sur cette page : on envoie sans)
+    const say = async msg => sendMessage(senderId, { text: toSmallCaps(msg) }, pageAccessToken);
 
     const sendFile = file => sendAttachment(senderId, file, pageAccessToken);
     const imageFile = img => ({ type: 'image', buffer: img.buffer, mime: img.mime, filename: 'lumin.jpg' });
