@@ -204,15 +204,7 @@ const store = { getUser, addHistory, clearHistory, save };
 
 // ===================== MÉDIAS =====================
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-// Message d'erreur renvoyé par l'API (ex : "API key not valid"), pour savoir POURQUOI ça échoue
-const apiMsg = e => {
-  const d = e?.response?.data;
-  const m = d?.error?.message || d?.error || d?.message;
-  return typeof m === 'string' ? m.replace(/\s+/g, ' ').slice(0, 90) : '';
-};
-const errReason = e => String(
-  e?.response?.status ? `HTTP ${e.response.status}${apiMsg(e) ? ' · ' + apiMsg(e) : ''}` : e?.code || e?.message || 'erreur'
-).slice(0, 170);
+const errReason = e => String(e?.response?.status ? `HTTP ${e.response.status}` : e?.code || e?.message || 'erreur').slice(0, 80);
 const polliHeaders = () => (POLLI_KEY ? { Authorization: `Bearer ${POLLI_KEY}` } : {});
 const keyParam = () => (POLLI_KEY ? `&key=${encodeURIComponent(POLLI_KEY)}` : '');
 
@@ -404,14 +396,10 @@ async function transcribeAudio(url) {
 // 👁️ Vision Gemini : clés lues dans l'environnement Render (jamais écrites dans le code)
 //   GEMINI_API_KEY_GPT4 (principale), GEMINI_API_KEY_FALLBACK (secours), GEMINI_API_KEY (au choix)
 //   GEMINI_MODELS (facultatif) : modèles séparés par des virgules
-// UN SEUL TOKEN : GEMINI_API_KEY_GPT4 sert pour la vision, le chat, la recherche et les images.
-// (si elle est absente, on prend GEMINI_API_KEY ou GEMINI_KEY ou GOOGLE_API_KEY, toujours une seule clé)
-const geminiKeys = () => {
-  const key = [process.env.GEMINI_API_KEY_GPT4, process.env.GEMINI_API_KEY, process.env.GEMINI_KEY, process.env.GOOGLE_API_KEY]
+const geminiKeys = () =>
+  [process.env.GEMINI_API_KEY_GPT4, process.env.GEMINI_API_KEY_FALLBACK, process.env.GEMINI_API_KEY, process.env.GEMINI_KEY, process.env.GOOGLE_API_KEY]
     .map(k => String(k || '').trim())
-    .find(k => k.length > 20 && !/ta[_ ]cl[ée]|cl[ée] api/i.test(k));
-  return key ? [key] : [];
-};
+    .filter((k, i, a) => k.length > 20 && !/ta[_ ]cl[ée]|cl[ée] api/i.test(k) && a.indexOf(k) === i);
 const geminiModels = () =>
   (process.env.GEMINI_MODELS || 'gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash-lite,gemini-3.1-flash-lite-preview')
     .split(',').map(m => m.trim()).filter(Boolean);
@@ -456,7 +444,6 @@ function visionSystem(ctx = {}) {
     `Tu es "${BOT_NAME}", créé par "${CREATOR}". Tu VOIS réellement l'image jointe : base-toi uniquement sur ce qui est visible, n'invente rien. Si un détail est flou ou illisible, dis-le.`,
     ctx.name ? `Prénom de l'utilisateur : ${ctx.name}.` : '',
     ctx.history ? `Conversation récente :\n${ctx.history}` : '',
-    `Date et heure actuelles à Kinshasa : ${getTime()}. Tu as accès à la recherche Google en direct : si l'image montre quelque chose dont l'info peut avoir changé (personne publique, produit, prix, lieu, match, actualité, événement), vérifie sur le web et donne l'info la plus récente, avec sa date.`,
     ctx.lastDesc ? `Ta description précédente de CETTE image (NE LA RÉPÈTE PAS, réponds seulement à la nouvelle question ou apporte du nouveau) : ${ctx.lastDesc}` : '',
     `Réponds précisément à la question, sans la recopier. Français naturel, ton pote, 1-2 emojis, 2 à 6 lignes (plus si on demande des détails), sans markdown ni lien.`
   ].filter(Boolean).join('\n');
@@ -479,35 +466,29 @@ async function geminiVision(img, question, ctx = {}) {
   const mimeType = ['image/png', 'image/webp', 'image/jpeg', 'image/gif'].includes(img.mime) ? img.mime : 'image/jpeg';
   const b64 = img.buffer.toString('base64');
   const system = visionSystem(ctx);
-  const body = grounded => ({
-    systemInstruction: { parts: [{ text: system }] },
-    contents: [{ role: 'user', parts: [{ text: question }, { inline_data: { mime_type: mimeType, data: b64 } }] }],
-    generationConfig: { temperature: 0.2, maxOutputTokens: 1200 },
-    ...(grounded ? { tools: [{ google_search: {} }] } : {})
-  });
 
-  // 1) avec recherche Google en direct (temps réel), 2) sans, si le compte ne la permet pas
-  const plan = [
-    ...geminiSearchModels().slice(0, 2).map(model => ({ model, grounded: true })),
-    ...geminiModels().slice(0, 3).map(model => ({ model, grounded: false }))
-  ];
-
-  const key = keys[0];
   let attempts = 0;
-  for (const step of plan) {
-    if (attempts >= 5) break; // chaque tentative renvoie l'image en base64
-    attempts++;
-    try {
-      const { data } = await geminiCall(step.model, key, body(step.grounded), { timeout: 30000, maxBodyLength: 8 * 1024 * 1024 });
-      const text = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
-      if (text.length > 1) {
-        geminiVision.live = step.grounded;
-        return text.replace(/\[\d+\]/g, '').trim();
+  for (const key of keys) {
+    for (const model of geminiModels()) {
+      if (attempts >= 4) break; // chaque tentative renvoie l'image en base64
+      attempts++;
+      try {
+        const { data } = await geminiCall(
+          model, key,
+          {
+            systemInstruction: { parts: [{ text: system }] },
+            contents: [{ role: 'user', parts: [{ text: question }, { inline_data: { mime_type: mimeType, data: b64 } }] }],
+            generationConfig: { temperature: 0.2, maxOutputTokens: 1200 }
+          },
+          { timeout: 25000, maxBodyLength: 8 * 1024 * 1024 }
+        );
+        const text = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
+        if (text.length > 1) return text;
+      } catch (error) {
+        geminiVision.lastError = errReason(error);
+        console.error(`Gemini ${model} en échec :`, error.response?.status || error.message);
+        if ([401, 403].includes(error.response?.status)) break; // clé refusée : on passe à la clé suivante
       }
-    } catch (error) {
-      geminiVision.lastError = errReason(error);
-      console.error(`Gemini vision ${step.model}${step.grounded ? ' (web)' : ''} en échec :`, error.response?.status || error.message);
-      if ([401, 403].includes(error.response?.status) && !step.grounded) break; // clé refusée
     }
   }
   return null;
@@ -1896,11 +1877,6 @@ module.exports = {
           { contents: [{ role: 'user', parts: [{ text: 'Dis juste ok' }] }], generationConfig: { maxOutputTokens: 10 } },
           { timeout: 25000 }
         )]] : []),
-        ...(geminiKeys().length ? [['Gemini + recherche Google', () => geminiCall(
-          geminiSearchModels()[0], geminiKeys()[0],
-          { contents: [{ role: 'user', parts: [{ text: 'Quel jour sommes-nous ?' }] }], tools: [{ google_search: {} }], generationConfig: { maxOutputTokens: 20 } },
-          { timeout: 30000 }
-        )]] : []),
         ['Paroles', () => axios.get(LYRICS_API, { params: { song: 'hello adele' }, timeout: 25000 })],
         ['Modification d\'image', async () => {
           const r = await axios.get(EDIT_API, { params: { url: 'https://picsum.photos/200', prompt: 'test' }, timeout: 30000, validateStatus: () => true, responseType: 'arraybuffer' });
@@ -1920,7 +1896,7 @@ module.exports = {
       await say([
         '🔧 Diagnostic Lumin',
         `🔑 POLLI_KEY : ${POLLI_KEY ? 'oui' : 'NON (certains services Pollinations peuvent refuser)'}`,
-        `🔑 Token Gemini unique (vision, chat, image) : ${geminiKeys().length ? "OK" : 'NON (GEMINI_API_KEY_GPT4 absente ou invalide sur Render)'}`,
+        `🔑 Clé Gemini (vision) : ${geminiKeys().length ? geminiKeys().length + ' trouvée(s)' : 'NON (GEMINI_API_KEY_GPT4 absente ou invalide sur Render)'}`,
         `👑 ADMIN_IDS : ${ADMIN_IDS.length ? 'oui' : 'non défini'}`,
         '',
         ...lines
@@ -2237,4 +2213,11 @@ module.exports = {
         user.askedName = true;
         user.awaitingName = true;
         store.save();
-        await say('🙋 Au fait, comment tu t\'appelles ? Écris-
+        await say('🙋 Au fait, comment tu t\'appelles ? Écris-moi ton prénom, je m\'en souviendrai ! 😊');
+      }
+    } catch (error) {
+      console.error('Erreur Lumin :', error.response?.data || error.message);
+      await say('😅 Oups, une erreur est survenue. Réessaie dans un instant ! 🙏');
+    }
+  }
+};
