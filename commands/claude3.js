@@ -204,7 +204,15 @@ const store = { getUser, addHistory, clearHistory, save };
 
 // ===================== MÉDIAS =====================
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const errReason = e => String(e?.response?.status ? `HTTP ${e.response.status}` : e?.code || e?.message || 'erreur').slice(0, 80);
+// Message d'erreur renvoyé par l'API (ex : "API key not valid"), pour savoir POURQUOI ça échoue
+const apiMsg = e => {
+  const d = e?.response?.data;
+  const m = d?.error?.message || d?.error || d?.message;
+  return typeof m === 'string' ? m.replace(/\s+/g, ' ').slice(0, 90) : '';
+};
+const errReason = e => String(
+  e?.response?.status ? `HTTP ${e.response.status}${apiMsg(e) ? ' · ' + apiMsg(e) : ''}` : e?.code || e?.message || 'erreur'
+).slice(0, 170);
 const polliHeaders = () => (POLLI_KEY ? { Authorization: `Bearer ${POLLI_KEY}` } : {});
 const keyParam = () => (POLLI_KEY ? `&key=${encodeURIComponent(POLLI_KEY)}` : '');
 
@@ -1888,6 +1896,11 @@ module.exports = {
           { contents: [{ role: 'user', parts: [{ text: 'Dis juste ok' }] }], generationConfig: { maxOutputTokens: 10 } },
           { timeout: 25000 }
         )]] : []),
+        ...(geminiKeys().length ? [['Gemini + recherche Google', () => geminiCall(
+          geminiSearchModels()[0], geminiKeys()[0],
+          { contents: [{ role: 'user', parts: [{ text: 'Quel jour sommes-nous ?' }] }], tools: [{ google_search: {} }], generationConfig: { maxOutputTokens: 20 } },
+          { timeout: 30000 }
+        )]] : []),
         ['Paroles', () => axios.get(LYRICS_API, { params: { song: 'hello adele' }, timeout: 25000 })],
         ['Modification d\'image', async () => {
           const r = await axios.get(EDIT_API, { params: { url: 'https://picsum.photos/200', prompt: 'test' }, timeout: 30000, validateStatus: () => true, responseType: 'arraybuffer' });
@@ -2224,11 +2237,4 @@ module.exports = {
         user.askedName = true;
         user.awaitingName = true;
         store.save();
-        await say('🙋 Au fait, comment tu t\'appelles ? Écris-moi ton prénom, je m\'en souviendrai ! 😊');
-      }
-    } catch (error) {
-      console.error('Erreur Lumin :', error.response?.data || error.message);
-      await say('😅 Oups, une erreur est survenue. Réessaie dans un instant ! 🙏');
-    }
-  }
-};
+        await say('🙋 Au fait, comment tu t\'appelles ? Écris-
