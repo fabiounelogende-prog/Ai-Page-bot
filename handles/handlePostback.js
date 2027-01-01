@@ -1,5 +1,5 @@
 const { sendMessage } = require('./sendMessage');
-const lumin = require('../commands/lumin');
+const lumin = require('../commands/claude3');
 
 // Boutons qui doivent simplement afficher le menu
 const MENU_PAYLOADS = ['GET_STARTED', 'GET_STARTED_PAYLOAD', 'MENU', 'HELP'];
