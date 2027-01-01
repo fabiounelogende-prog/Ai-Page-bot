@@ -1337,10 +1337,41 @@ const aplatir = messages =>
 
 const propre = t => t.replace(/\[\d+\]/g, '').trim();
 
+// 🔎 Grok (xAI) : utilisé pour la recherche quand GROK_API_KEY existe dans l'environnement
+const GROK_KEY = String(process.env.GROK_API_KEY || '').trim();
+const GROK_MODEL = 'grok-4.7';
+
+async function grokSearch(messages) {
+  const { data } = await axios.post(
+    'https://api.x.ai/v1/responses',
+    { model: GROK_MODEL, input: messages, tools: [{ type: 'web_search' }, { type: 'x_search' }] },
+    { timeout: 90000, headers: { Authorization: `Bearer ${GROK_KEY}`, 'Content-Type': 'application/json' } }
+  );
+  return (data?.output || [])
+    .filter(o => o.type === 'message')
+    .flatMap(o => o.content || [])
+    .map(c => (c.type === 'output_text' ? c.text : ''))
+    .join('')
+    .replace(/\[\[?\d+\]?\]\(https?:[^)]*\)/g, '')
+    .trim();
+}
+
 async function searchAnswer(messages, maxTokens) {
   const errors = [];
   searchAnswer.degraded = false;
   searchAnswer.lastError = '';
+
+  // 0) Grok, si sa clé est présente
+  if (GROK_KEY) {
+    try {
+      const text = await grokSearch(messages);
+      if (text) return text;
+      errors.push('Grok : réponse vide');
+    } catch (error) {
+      console.error('Recherche Grok en échec :', error.response?.data?.error || error.message);
+      errors.push(`Grok ${errReason(error)}`);
+    }
+  }
 
   // 1) Christus
   const prompt = aplatir(messages).slice(-6000);
@@ -1862,6 +1893,7 @@ module.exports = {
       const report = [
         '🔧 Diagnostic Lumin',
         `🔑 POLLI_KEY : ${POLLI_KEY ? 'oui' : 'NON'}`,
+        `🔑 Clé Grok : ${GROK_KEY ? 'oui (recherche via Grok)' : 'non (recherche via Christus)'}`,
         `🔑 Clé Gemini : ${geminiKeys().length ? geminiKeys().length + ' trouvée(s)' : 'NON'}`,
         `👑 ADMIN_IDS : ${ADMIN_IDS.length ? 'oui' : 'non défini'}`,
         '',
