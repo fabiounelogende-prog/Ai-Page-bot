@@ -28,12 +28,10 @@ const TIKTOK_API = 'https://azadx69x-all-apis-top.vercel.app/api/tiktok';
 const EDIT_API = 'https://azadx69x.is-a.dev/api/editor';
 
 const GEN = 'https://gen.pollinations.ai';
-const POLLI_TEXT_LEGACY = 'https://text.pollinations.ai/openai';
 const POLLI_IMAGE_LEGACY = 'https://image.pollinations.ai/prompt';
 const POLLI_KEY = String(process.env.POLLI_KEY || process.env.POLLI_TOKEN || process.env.POLLINATIONS_API_KEY || '').replace(/^["']|["']$/g, '').trim();
 const POLLI_MODEL = process.env.POLLI_MODEL || 'openai';
 const POLLI_STT_MODEL = process.env.POLLI_STT_MODEL || 'whisper-large-v3';
-const POLLI_SEARCH_MODEL = process.env.POLLI_SEARCH_MODEL || 'gemini-search';
 const VOICE = process.env.LUMIN_VOICE || 'nova';
 
 const SONG_DEFAULT_SECONDS = 30;
@@ -58,10 +56,10 @@ const WELCOME = [
   '✨ Lumin IA : une nouvelle ère commence ! ✨',
   '',
   '💼 création',
-  'imagine [idée] • chanson [idée] • say [texte] • voix on/off',
+  'sing [titre] • imagine [idée] • chanson [idée] • say [texte] • voix on/off',
   '',
   '💼 images',
-  'envoie une photo puis pose ta question, ou écris “modifie…”',
+  'envoie une photo, une vidéo ou un PDF puis pose ta question, ou écris “modifie…”',
   '',
   '💼 recherche',
   'recherche [sujet] • actu • météo [ville] • taux 100 usd en cdf • crypto bitcoin',
@@ -554,6 +552,48 @@ async function geminiImage(prompt, srcImg) {
   return null;
 }
 
+// 🎬 Vidéos et PDF (Gemini)
+const MAX_MEDIA = 14 * 1024 * 1024; // limite prudente pour un envoi direct à Gemini
+
+async function analyzeMedia(url, question, ctx = {}) {
+  const file = await downloadBuffer(url, 90000);
+  const mime = file.mime === 'application/pdf' || file.mime.startsWith('video/') ? file.mime : null;
+  if (!mime) throw new Error('FORMAT');
+  if (file.buffer.length > MAX_MEDIA) throw new Error('TROP_LOURD');
+
+  const system = [
+    `Tu es "${BOT_NAME}", créé par "${CREATOR}". Base-toi uniquement sur ce qui est visible ou audible dans le fichier joint, n'invente rien.`,
+    ctx.name ? `Prénom de l'utilisateur : ${ctx.name}.` : '',
+    'Réponds en français, ton pote, sans markdown.'
+  ].filter(Boolean).join('\n');
+
+  let attempts = 0;
+  let last = new Error('GEMINI_API_KEY manquante');
+  for (const key of geminiKeys()) {
+    for (const model of geminiModels()) {
+      if (attempts >= 3) break;
+      attempts++;
+      try {
+        const { data } = await geminiCall(
+          model, key,
+          {
+            systemInstruction: { parts: [{ text: system }] },
+            contents: [{ role: 'user', parts: [{ text: question }, { inline_data: { mime_type: mime, data: file.buffer.toString('base64') } }] }],
+            generationConfig: { temperature: 0.3, maxOutputTokens: 4000 }
+          },
+          { timeout: 120000, maxBodyLength: 25 * 1024 * 1024 }
+        );
+        const text = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
+        if (text) return text;
+      } catch (error) {
+        last = error;
+        console.error(`Gemini média ${model} :`, error.response?.status || error.message);
+      }
+    }
+  }
+  throw last;
+}
+
 // 👁️ Vision
 async function analyzeImage(imageUrl, question, ctx = {}) {
   const q = question || 'Décris en détail cette image, avec tout le texte visible.';
@@ -562,42 +602,7 @@ async function analyzeImage(imageUrl, question, ctx = {}) {
   const gem = await geminiVision(img, q, ctx);
   if (gem) return gem;
 
-  const content = [
-    { type: 'text', text: q },
-    { type: 'image_url', image_url: { url: `data:${img.mime};base64,${img.buffer.toString('base64')}` } }
-  ];
-  const body = {
-    model: POLLI_MODEL,
-    messages: [{ role: 'system', content: visionSystem(ctx) }, { role: 'user', content }],
-    max_tokens: 8000
-  };
-
-  const targets = [
-    { url: `${GEN}/v1/chat/completions`, headers: polliHeaders() },
-    { url: POLLI_TEXT_LEGACY, headers: {} }
-  ];
-  let last;
-  for (const t of targets) {
-    try {
-      const { data } = await withRetry(() => axios.post(t.url, body, { timeout: 90000, headers: t.headers }), 2);
-      const text = data?.choices?.[0]?.message?.content;
-      if (text && !MSG_SOLDE.test(text)) return text;
-      throw new Error('Aucune description reçue.');
-    } catch (error) {
-      last = error;
-      console.error('Vision en échec :', error.response?.status || error.message);
-    }
-  }
-  try {
-    const url = `https://text.pollinations.ai/${encodeURIComponent(q)}?model=openai&image=${encodeURIComponent(imageUrl)}`;
-    const { data } = await axios.get(url, { timeout: 90000 });
-    const text = typeof data === 'string' ? data : data?.choices?.[0]?.message?.content;
-    if (text && String(text).trim() && !MSG_SOLDE.test(text)) return String(text);
-  } catch (error) {
-    console.error('Vision (secours) en échec :', error.response?.status || error.message);
-    last = last || error;
-  }
-  throw last || new Error('Vision indisponible');
+  throw new Error(geminiKeys().length ? 'Gemini vision indisponible' : 'GEMINI_API_KEY manquante');
 }
 
 // 🎌 Anime
@@ -1077,7 +1082,10 @@ async function sendTyping(senderId, pageAccessToken) {
 
 // ===================== ÉTATS TEMPORAIRES =====================
 const pinSessions = new Map();
+const singSessions = new Map();
+const XALMAN = 'https://xalman-apis.vercel.app/api';
 const lastImages = new Map();
+const lastMedia = new Map();
 const nameRetry = new Map();
 const NOT_A_NAME = new Set([
   'salut', 'bonjour', 'bonsoir', 'hello', 'hi', 'yo', 'cc', 'slt', 'hey', 'coucou', 'ok', 'oui', 'non',
@@ -1215,6 +1223,7 @@ function buildSystem(user, isAdmin) {
     `TIKTOK_TRIGGER: [mot-clé de recherche]`,
     `EDIT_TRIGGER: [instruction de modification en anglais, pour l'image envoyée]`,
     `WEATHER_TRIGGER: [nom de la ville]`,
+    `MUSIC_TRIGGER: [titre et artiste d'une musique existante à envoyer]`,
     `WEB_TRIGGER: [question à chercher sur le web]`,
     `Pour une info récente qui a pu changer (actualités, sport, prix, personnalités en poste) : WEB_TRIGGER. N'invente jamais une info récente.`,
     `S'il demande de parler ou un vocal : AUDIO_TRIGGER. S'il demande de chanter : SONG_TRIGGER. Paroles : LYRICS_TRIGGER. Vidéo : TIKTOK_TRIGGER. Retouche de photo : EDIT_TRIGGER.`,
@@ -1361,48 +1370,30 @@ async function searchAnswer(messages, maxTokens) {
   searchAnswer.degraded = false;
   searchAnswer.lastError = '';
 
-  // 0) Grok, si sa clé est présente
-  if (GROK_KEY) {
-    try {
-      const text = await grokSearch(messages);
-      if (text) return text;
-      errors.push('Grok : réponse vide');
-    } catch (error) {
-      console.error('Recherche Grok en échec :', error.response?.data?.error || error.message);
-      errors.push(`Grok ${errReason(error)}`);
-    }
-  }
+  // Seulement de vraies recherches web, dans l'ordre
+  const sources = [];
+  if (GROK_KEY) sources.push(['Grok', () => grokSearch(messages)]);
+  if (geminiKeys().length) sources.push(['Gemini', async () => extractText(await geminiChat(messages, maxTokens, true))]);
 
-  // 1) Christus
-  const prompt = aplatir(messages).slice(-6000);
-  try {
-    return propre(await Promise.any(CHRISTUS_APIS.map(url => apiAgent(url, prompt))));
-  } catch (error) {
-    const e = error.errors?.[0] || error;
-    console.error('Recherche Christus en échec :', e.response?.status || e.message);
-    errors.push(`Christus ${errReason(e)}`);
-  }
-
-  // 2) Gemini avec recherche Google
-  if (geminiKeys().length) {
+  for (const [nom, chercher] of sources) {
     try {
-      const text = extractText(await geminiChat(messages, maxTokens, true));
+      const text = await chercher();
       if (text && text.trim()) return propre(text);
-      errors.push('Gemini : réponse vide');
+      errors.push(`${nom} : réponse vide`);
     } catch (error) {
-      console.error('Recherche Gemini en échec :', error.response?.status || error.message);
-      errors.push(`Gemini ${errReason(error)}`);
+      console.error(`Recherche ${nom} en échec :`, error.response?.status || error.message);
+      errors.push(`${nom} ${errReason(error)}`);
     }
   }
 
-  searchAnswer.lastError = errors.join(' · ');
+  searchAnswer.lastError = errors.join(' · ') || 'aucune clé de recherche configurée';
+  console.error('Aucune recherche web :', searchAnswer.lastError);
 
-  const plain = await runEngines({ flat: aplatir(messages), messages, maxTokens });
-  if (plain) {
-    searchAnswer.degraded = true;
-    return `ℹ️ Je n'ai pas accès au web en direct pour le moment, voici ce que je sais (ça peut être dépassé) :\n${plain}`;
-  }
-  return null;
+  // Dernier secours : Christus et les autres moteurs, annoncés comme NON vérifiés
+  const plain = await runEngines({ flat: aplatir(messages).slice(-6000), messages, maxTokens });
+  if (!plain) return null;
+  searchAnswer.degraded = true;
+  return `ℹ️ Je n'ai pas accès au web en direct pour le moment, voici ce que je sais (ça peut être dépassé) :\n${plain}`;
 }
 
 function liveSystem(user, hint) {
@@ -1464,7 +1455,7 @@ async function writeLyrics(description) {
 }
 
 function parseTrigger(text) {
-  const m = text.match(/(IMAGINE|VISION|PIN|MAP|AUDIO|ANIME|SONG|LYRICS|TIKTOK|EDIT|WEATHER|WEB)_TRIGGER:?\s*([\s\S]*)/i);
+  const m = text.match(/(IMAGINE|VISION|PIN|MAP|AUDIO|ANIME|SONG|LYRICS|TIKTOK|EDIT|WEATHER|WEB|MUSIC)_TRIGGER:?\s*([\s\S]*)/i);
   if (!m) return null;
 
   const kind = m[1].toUpperCase();
@@ -1640,13 +1631,116 @@ module.exports = {
       }
     };
 
+    // ===== Commentaire IA =====
+    const commenter = async (sujet, img) => {
+      try {
+        const user = store.getUser(senderId);
+        const demande = `Tu es ${BOT_NAME}. ${sujet} Donne ton commentaire en 1 ou 2 phrases, en français, ton pote.`;
+        let avis = img ? await geminiVision(img, demande, { name: displayName(user) }) : null;
+        if (!avis) {
+          const p = `${demande} Tu n'as pas vu ni écouté le résultat : ne le décris pas et n'invente rien.`;
+          avis = await runEngines({ flat: p, messages: [{ role: 'user', content: p }], maxTokens: 300 });
+        }
+        if (!avis) return;
+        const message = cleanMarkdown(avis);
+        store.addHistory(senderId, 'bot', message);
+        await say(message);
+      } catch (error) {
+        console.error('Commentaire :', error.message);
+      }
+    };
+
+    // ===== Sing : musique YouTube =====
+    const doSingMusic = async video => {
+      try {
+        sendTyping(senderId, pageAccessToken);
+        const { data: mp3 } = await axios.get(`${XALMAN}/ytmp3`, { params: { url: video.url }, timeout: 90000 });
+        if (!mp3?.success || !mp3.url) throw new Error('pas de mp3');
+        const titre = String(mp3.title || video.title || 'Musique').trim();
+        const file = await downloadBuffer(mp3.url, 120000);
+        if (file.buffer.length > 25 * 1024 * 1024) return say('❌ Ce morceau dépasse 25 Mo. Choisis-en un plus court.');
+        if (file.buffer.length < 20000 || /json|html/.test(file.mime)) throw new Error('fichier invalide');
+        await say(`🎵 ${titre}${video.channel ? `\n🎤 ${video.channel}` : ''}${video.duration ? `\n⏱️ ${video.duration}` : ''}`);
+        const sent = await sendFile(audioFile({ buffer: file.buffer, mime: 'audio/mpeg' }, 'musique.mp3'));
+        if (!sent) throw new Error('envoi refusé');
+        store.addHistory(senderId, 'user', `musique : ${titre}`);
+        await commenter(`Tu viens d'envoyer la musique "${titre}".`);
+      } catch (error) {
+        console.error('Sing :', error.message);
+        await say('❌ Impossible d\'envoyer cette musique. Essaie un autre résultat 🙏');
+      }
+    };
+
+    const doSearchMusic = async query => {
+      const direct = /^-d\s+/i.test(query);
+      const q = query.replace(/^-d\s+/i, '');
+      if (/^https?:\/\/(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//i.test(q)) return doSingMusic({ url: q });
+      try {
+        const { data } = await axios.get(`${XALMAN}/ytsearch`, { params: { q }, timeout: 30000 });
+        const sec = d => String(d || '').split(':').map(Number).reduce((a, n) => a * 60 + n, 0) || 0;
+        const liste = (data?.results || []).filter(v => v.url && sec(v.duration) > 0 && sec(v.duration) <= 900).slice(0, 6);
+        if (!liste.length) return say(`❌ Aucun résultat pour « ${q} ».`);
+        if (direct) return doSingMusic(liste[0]);
+
+        pinSessions.delete(senderId);
+        singSessions.set(senderId, { liste, at: Date.now() });
+        for (const [i, v] of liste.entries()) {
+          if (!v.thumbnail) continue;
+          try {
+            await say(`${i + 1} 👇`);
+            await sendFile(imageFile(await downloadBuffer(v.thumbnail, 15000)));
+          } catch (error) {
+            console.error('Photo sing :', error.message);
+          }
+        }
+        await say(`🎧 Choisis ton son :\n\n${liste.map((v, i) => `${i + 1}. ${String(v.title).slice(0, 60)} (${v.duration})`).join('\n')}\n\n👉 Réponds avec un chiffre (1-${liste.length})`);
+      } catch (error) {
+        console.error('Recherche sing :', error.message);
+        await say('❌ La recherche de musique ne répond pas. Réessaie dans un instant 🙏');
+      }
+    };
+
     // ===== Actions =====
-    const doImagine = (prompt, intro) =>
-      deliver(
-        null,
-        async () => imageFile(await media.generateImage(prompt)),
-        '❌ Erreur lors de la génération de l\'image. Réessaie dans un moment 🙏' + (debug && geminiImage.lastError ? `\n🔧 Gemini image : ${geminiImage.lastError}` : '')
-      );
+    const doImagine = async prompt => {
+      let img;
+      try {
+        img = await media.generateImage(prompt);
+        const sent = await sendFile(imageFile(img));
+        if (!sent) throw new Error('envoi du fichier refusé');
+      } catch (error) {
+        console.error('Erreur image :', error.response?.status || error.message);
+        return say('❌ Erreur lors de la génération de l\'image. Réessaie dans un moment 🙏' +
+          (debug && geminiImage.lastError ? `\n🔧 Gemini image : ${geminiImage.lastError}` : ''));
+      }
+
+      // L'image est envoyée : Lumin donne maintenant son avis
+      try {
+        sendTyping(senderId, pageAccessToken);
+        const user = store.getUser(senderId);
+        const idee = String(prompt).slice(0, 300);
+
+        // 1) Avec Gemini, Lumin regarde vraiment l'image
+        let avis = await geminiVision(
+          img,
+          `Tu viens de créer cette image pour l'utilisateur, à partir de l'idée : "${idee}". Donne ton avis en 2 ou 3 phrases : ce que tu trouves réussi, un détail à améliorer si tu en vois un, puis propose une variante.`,
+          { name: displayName(user) }
+        );
+
+        // 2) Sinon il parle de l'idée, sans prétendre avoir vu l'image
+        if (!avis) {
+          const demande = `Tu es ${BOT_NAME}. Tu viens d'envoyer une image créée à partir de l'idée : "${idee}". Tu ne peux pas voir le résultat : ne le décris pas. En 2 phrases en français, dis ce que tu penses de l'idée et propose une variante.`;
+          avis = await runEngines({ flat: demande, messages: [{ role: 'user', content: demande }], maxTokens: 300 });
+        }
+
+        const message = avis ? cleanMarkdown(avis) : '✨ Voilà ton image ! Tu veux que je change quelque chose ?';
+        store.addHistory(senderId, 'user', `imagine ${idee}`);
+        store.addHistory(senderId, 'bot', `(image créée) ${message}`);
+        for (const chunk of splitText(message)) await say(chunk);
+        if (user.voice) await speak(message);
+      } catch (error) {
+        console.error('Avis sur l\'image :', error.message);
+      }
+    };
 
     const doMap = async (location, intro) => {
       try {
@@ -1802,6 +1896,7 @@ module.exports = {
         if (!sent) return say('❌ Impossible d\'envoyer l\'image modifiée 🙏');
         store.addHistory(senderId, 'user', `[Image à modifier] ${prompt}`.slice(0, 300));
         store.addHistory(senderId, 'bot', '(image modifiée envoyée)');
+        await commenter(`Tu viens de modifier une image selon la demande : "${prompt}".`, img);
       } catch (error) {
         console.error('Erreur édition :', error.response?.status || error.message);
         await say('❌ Impossible de modifier cette image pour le moment 🙏' + why(error));
@@ -1907,6 +2002,7 @@ module.exports = {
         const pins = await pinterest.searchPins(query);
         if (!pins.length) return say('❌ Aucun résultat trouvé sur Pinterest.');
 
+        singSessions.delete(senderId);
         pinSessions.set(senderId, { query, pins, page: 1, at: Date.now() });
         const count = Math.min(pinterest.PER_PAGE, pins.length);
 
@@ -1976,11 +2072,14 @@ module.exports = {
         return true;
       }
       const url = pinterest.pinUrl(pagePins[choice - 1]);
-      await deliver(
-        null,
-        async () => imageFile(await media.downloadBuffer(url, 20000)),
-        '❌ Erreur lors du téléchargement de l\'image 🙏'
-      );
+      try {
+        const img = await media.downloadBuffer(url, 20000);
+        if (!(await sendFile(imageFile(img)))) throw new Error('envoi refusé');
+        await commenter("Tu viens d'envoyer cette image trouvée sur Pinterest.", img);
+      } catch (error) {
+        console.error('Image Pinterest :', error.message);
+        await say('❌ Erreur lors du téléchargement de l\'image 🙏');
+      }
       return true;
     };
 
@@ -1990,10 +2089,36 @@ module.exports = {
 
     // Image reçue : mémorisée ; Lumin ne répond que si un texte l'accompagne
     if (incomingImage) {
+      lastMedia.delete(senderId);
       lastImages.set(senderId, { url: incomingImage, at: Date.now() });
       if (text && detectEditIntent(text)) return doEdit(incomingImage, text);
-      return doVision(incomingImage, text, !text);
+      return doVision(incomingImage, text || 'Commente cette photo en 2 ou 3 phrases, comme un pote, puis demande ce que je veux en faire.');
     }
+    const doMedia = async (url, question) => {
+      try {
+        const user = store.getUser(senderId);
+        const q = question || 'Dis ce qu\'on voit et entend, puis donne ton commentaire en 1 ou 2 phrases.';
+        const answer = cleanMarkdown(await analyzeMedia(url, q, { name: displayName(user) }));
+        store.addVision(senderId, `Vidéo ou document : ${answer}`);
+        store.addHistory(senderId, 'user', `[Fichier envoyé] ${question || ''}`);
+        store.addHistory(senderId, 'bot', answer);
+        for (const chunk of splitText(answer)) await say(chunk);
+        if (user.voice) await speak(answer);
+      } catch (error) {
+        console.error('Erreur média :', error.response?.status || error.message);
+        if (error.message === 'TROP_LOURD') return say('❌ Fichier trop lourd (14 Mo max). Envoie une version plus courte 🙏');
+        if (error.message === 'FORMAT') return say('❌ Je lis les images, les vidéos et les PDF seulement 🙏');
+        await say('❌ Impossible d\'analyser ce fichier pour le moment 🙏' + why(error));
+      }
+    };
+
+    const incomingMedia = getAttachmentUrl(event, 'video') || getAttachmentUrl(event, 'file');
+    if (incomingMedia) {
+      lastMedia.set(senderId, { url: incomingMedia, at: Date.now() });
+      lastImages.delete(senderId);
+      return doMedia(incomingMedia, text);
+    }
+
     const recentImage = () => {
       const entry = lastImages.get(senderId);
       return entry && Date.now() - entry.at < IMAGE_TTL_MS ? entry.url : null;
@@ -2016,6 +2141,17 @@ module.exports = {
       return;
     }
 
+    const sing = singSessions.get(senderId);
+    if (sing && /^\d$/.test(text)) {
+      if (Date.now() - sing.at < 3 * 60 * 1000) {
+        const video = sing.liste[Number(text) - 1];
+        if (!video) return say(`❌ Choisis un chiffre entre 1 et ${sing.liste.length}.`);
+        singSessions.delete(senderId);
+        return doSingMusic(video);
+      }
+      singSessions.delete(senderId);
+    }
+
     if (await handlePinSession()) return;
 
     const low = text.toLowerCase();
@@ -2024,6 +2160,8 @@ module.exports = {
       store.clearHistory(senderId);
       pinSessions.delete(senderId);
       lastImages.delete(senderId);
+      singSessions.delete(senderId);
+      lastMedia.delete(senderId);
       await say('🧹 Mémoire effacée ! On repart de zéro ✨');
       return;
     }
@@ -2049,6 +2187,7 @@ module.exports = {
     const restText = rest.join(' ').trim();
 
     if (word === 'imagine' && restText && !/^qu/i.test(restText)) return doImagine(restText);
+    if (['sing', 'music', 'musique'].includes(word) && restText) return doSearchMusic(restText);
     if (word === 'say' && restText) return doSay(restText);
     if (word === 'pin' && restText) return doPin(restText);
     if (word === 'map' && restText) return doMap(restText);
@@ -2092,6 +2231,11 @@ module.exports = {
       return doVision(recentImage(), restText);
     }
 
+    const media_ = lastMedia.get(senderId);
+    if (media_ && Date.now() - media_.at < IMAGE_TTL_MS && /\b(?:la|cette|dans la) vid[ée]o\b|\b(?:le|ce) (?:pdf|document|fichier)\b/i.test(text)) {
+      return doMedia(media_.url, text);
+    }
+
     const speechIntent = detectSpeechIntent(text);
     if (speechIntent) {
       if (speechIntent.kind === 'sing') return doSing(speechIntent.theme);
@@ -2104,6 +2248,7 @@ module.exports = {
     const runAction = async (kind, arg, intro) => {
       switch (kind) {
         case 'IMAGINE': return doImagine(arg, intro);
+        case 'MUSIC': return doSearchMusic(arg);
         case 'MAP': return doMap(arg, intro);
         case 'AUDIO': {
           if (detectSpeechIntent(arg) || arg.length < 12) return doTalk(text, intro);
