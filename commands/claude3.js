@@ -581,7 +581,7 @@ async function analyzeImage(imageUrl, question, ctx = {}) {
     try {
       const { data } = await withRetry(() => axios.post(t.url, body, { timeout: 90000, headers: t.headers }), 2);
       const text = data?.choices?.[0]?.message?.content;
-      if (text) return text;
+      if (text && !MSG_SOLDE.test(text)) return text;
       throw new Error('Aucune description reçue.');
     } catch (error) {
       last = error;
@@ -592,12 +592,12 @@ async function analyzeImage(imageUrl, question, ctx = {}) {
     const url = `https://text.pollinations.ai/${encodeURIComponent(q)}?model=openai&image=${encodeURIComponent(imageUrl)}`;
     const { data } = await axios.get(url, { timeout: 90000 });
     const text = typeof data === 'string' ? data : data?.choices?.[0]?.message?.content;
-    if (text && String(text).trim()) return String(text);
+    if (text && String(text).trim() && !MSG_SOLDE.test(text)) return String(text);
   } catch (error) {
     console.error('Vision (secours) en échec :', error.response?.status || error.message);
     last = last || error;
   }
-  throw last;
+  throw last || new Error('Vision indisponible');
 }
 
 // 🎌 Anime
@@ -1252,6 +1252,9 @@ function extractText(data) {
   return r?.text || data?.choices?.[0]?.message?.content || (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('') || data?.respond || data?.response || data?.text || data?.message || '';
 }
 
+// Messages de solde/publicité à ne jamais montrer à l'utilisateur
+const MSG_SOLDE = /paid balance|enter\.pollinations\.ai|pollinations account/i;
+
 // Les API gratuites n'ont pas toutes le même format de réponse
 function lireReponse(d, niveau = 0) {
   if (typeof d === 'string') return d.trim();
@@ -1272,7 +1275,7 @@ async function apiAgent(url, prompt) {
     try {
       const { data } = await axios.get(url, { params: { [param]: prompt }, timeout: 15000 });
       const t = lireReponse(data);
-      if (t && !t.startsWith('<')) {
+      if (t && !t.startsWith('<') && !MSG_SOLDE.test(t)) {
         bonParam.set(url, param);
         return t;
       }
@@ -1290,17 +1293,7 @@ const ENGINES = [
   ...AGENT_APIS.map(url => ({
     name: url.replace(/^https:\/\//, ''),
     ask: async ({ flat }) => ({ data: { result: await apiAgent(url, flat) } })
-  })),
-  {
-    name: 'pollinations',
-    ask: ({ messages, maxTokens }) =>
-      axios.post(`${GEN}/v1/chat/completions`, { model: POLLI_MODEL, messages, max_tokens: maxTokens || 700, temperature: 0.8 }, { timeout: 40000, headers: polliHeaders() })
-  },
-  {
-    name: 'pollinations-legacy',
-    ask: ({ messages, maxTokens }) =>
-      axios.post(POLLI_TEXT_LEGACY, { model: 'openai', messages, max_tokens: maxTokens || 700, temperature: 0.8 }, { timeout: 40000 })
-  }
+  }))
 ];
 
 const GEMINI_ENGINE = {
@@ -1368,23 +1361,6 @@ async function searchAnswer(messages, maxTokens) {
     } catch (error) {
       console.error('Recherche Gemini en échec :', error.response?.status || error.message);
       errors.push(`Gemini ${errReason(error)}`);
-    }
-  }
-
-  // 3) Pollinations
-  const targets = [
-    { label: 'Pollinations', url: `${GEN}/v1/chat/completions`, body: { model: POLLI_SEARCH_MODEL, messages, max_tokens: maxTokens || 700 }, headers: polliHeaders() },
-    { label: 'Pollinations (ancien)', url: POLLI_TEXT_LEGACY, body: { model: 'searchgpt', messages, max_tokens: maxTokens || 700 }, headers: {} }
-  ];
-  for (const t of targets) {
-    try {
-      const { data } = await axios.post(t.url, t.body, { timeout: 50000, headers: t.headers });
-      const text = extractText(data);
-      if (typeof text === 'string' && text.trim()) return propre(text);
-      errors.push(`${t.label} : réponse vide`);
-    } catch (error) {
-      console.error('Recherche web en échec :', error.response?.status || error.message);
-      errors.push(`${t.label} ${errReason(error)}`);
     }
   }
 
@@ -1864,7 +1840,6 @@ module.exports = {
       const ping = [{ role: 'user', content: 'Dis juste ok' }];
       const tests = [
         ...AGENT_APIS.map(url => [url.replace(/^https:\/\//, ''), () => apiAgent(url, 'Dis juste ok')]),
-        ['IA Pollinations', () => axios.post(`${GEN}/v1/chat/completions`, { model: POLLI_MODEL, messages: ping, max_tokens: 5 }, { timeout: 25000, headers: polliHeaders() })],
         ['Météo Open-Meteo', () => axios.get('https://geocoding-api.open-meteo.com/v1/search', { params: { name: 'Kinshasa', count: 1 }, timeout: 20000 })],
         ['Taux de change', () => axios.get('https://open.er-api.com/v6/latest/USD', { timeout: 20000 })],
         ...(geminiKeys().length ? [['Gemini (vision)', () => geminiCall(
