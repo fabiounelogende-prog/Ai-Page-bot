@@ -1,21 +1,18 @@
-const { sendMessage } = require('./sendMessage');
-const lumin = require('../commands/claude3');
+const { handleMessage } = require('./handleMessage');
 
 // Boutons qui doivent simplement afficher le menu
 const MENU_PAYLOADS = ['GET_STARTED', 'GET_STARTED_PAYLOAD', 'MENU', 'HELP'];
 
 async function handlePostback(event, pageAccessToken) {
-  const senderId = event.sender.id;
   const payload = String(event.postback?.payload || '').trim();
-
   if (!payload) return;
 
-  // Les autres boutons sont traités comme un message écrit à Lumin
+  // Le bouton est traité comme un message écrit par la personne
   const text = MENU_PAYLOADS.includes(payload.toUpperCase())
     ? 'menu'
     : String(event.postback.title || payload).trim();
 
-  await lumin.execute(senderId, text.split(/\s+/), pageAccessToken, sendMessage, event);
+  await handleMessage({ sender: event.sender, message: { text } }, pageAccessToken);
 }
 
 module.exports = { handlePostback };
