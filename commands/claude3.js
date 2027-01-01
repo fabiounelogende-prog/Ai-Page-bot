@@ -437,7 +437,7 @@ function visionSystem(ctx = {}) {
     ctx.name ? `Prénom de l'utilisateur : ${ctx.name}.` : '',
     ctx.history ? `Conversation récente :\n${ctx.history}` : '',
     ctx.lastDesc ? `Ta description précédente de cette image (ne la répète pas) : ${ctx.lastDesc}` : '',
-    `Réponds directement à la question, sans la recopier et sans annoncer que tu regardes l'image. Français naturel, ton pote, 1-2 emojis, 2 à 6 lignes (plus si on demande des détails), sans markdown ni lien.`
+    `Réponds directement à la question, sans la recopier et sans annoncer que tu regardes l'image. Français naturel, ton pote, 1-2 emojis, sans limite de longueur, sans markdown ni lien.`
   ].filter(Boolean).join('\n');
 }
 
@@ -468,7 +468,7 @@ async function geminiVision(img, question, ctx = {}) {
           {
             systemInstruction: { parts: [{ text: system }] },
             contents: [{ role: 'user', parts: [{ text: question }, { inline_data: { mime_type: mimeType, data: b64 } }] }],
-            generationConfig: { temperature: 0.2, maxOutputTokens: 1200 }
+            generationConfig: { temperature: 0.2, maxOutputTokens: 8000 }
           },
           { timeout: 25000, maxBodyLength: 8 * 1024 * 1024 }
         );
@@ -569,7 +569,7 @@ async function analyzeImage(imageUrl, question, ctx = {}) {
   const body = {
     model: POLLI_MODEL,
     messages: [{ role: 'system', content: visionSystem(ctx) }, { role: 'user', content }],
-    max_tokens: 700
+    max_tokens: 8000
   };
 
   const targets = [
@@ -1202,7 +1202,7 @@ function buildSystem(user, isAdmin) {
     `Ne parle jamais de la technologie ou de l'entreprise derrière toi. Ne dis jamais "en tant qu'IA".`,
     `Tu sais parler en vocal, chanter, créer des images, des cartes, chercher sur Pinterest et des animes, et voir les images. Ne dis jamais que tu ne peux pas : utilise les déclencheurs.`,
     `Infos sur ton créateur (n'invente rien de plus) : ${CREATOR_BIO}`,
-    `Style : pote décontracté, chaleureux, avec des emojis. Adapte la longueur à la demande : salut ou question simple = 1 à 3 lignes ; question normale = 3 à 6 lignes ; détails demandés = 8 à 12 lignes maximum. Pas de pavé, pas de répétitions. Réponds dans la langue de l'utilisateur (français par défaut). Pas de titres markdown.`,
+    `Style : pote décontracté, chaleureux, avec des emojis. Donne des réponses complètes et utiles, avec des explications et des exemples quand c'est pertinent. Pas de répétitions. Réponds dans la langue de l'utilisateur (français par défaut). Pas de titres markdown.`,
     `Déclencheurs, uniquement si la demande l'exige : écris une courte phrase sympa puis le déclencheur seul sur sa ligne :`,
     `IMAGINE_TRIGGER: [description détaillée en anglais de l'image à générer]`,
     `VISION_TRIGGER: [question sur la dernière image envoyée]`,
@@ -1264,19 +1264,25 @@ function lireReponse(d, niveau = 0) {
 }
 
 // Appel d'une API « agent » : essaie plusieurs noms de paramètre
+const bonParam = new Map(); // évite de retester les noms de paramètre à chaque fois
 async function apiAgent(url, prompt) {
+  const essais = bonParam.has(url) ? [bonParam.get(url)] : ['prompt', 'text', 'q', 'message'];
   let err = new Error('pas de réponse');
-  for (const param of ['prompt', 'text', 'q', 'message']) {
+  for (const param of essais) {
     try {
-      const { data } = await axios.get(url, { params: { [param]: prompt }, timeout: 25000 });
+      const { data } = await axios.get(url, { params: { [param]: prompt }, timeout: 15000 });
       const t = lireReponse(data);
-      if (t && !t.startsWith('<')) return t;
+      if (t && !t.startsWith('<')) {
+        bonParam.set(url, param);
+        return t;
+      }
     } catch (error) {
       err = error;
       const s = error.response?.status;
       if (!s || s >= 500 || [413, 414, 429].includes(s)) break;
     }
   }
+  bonParam.delete(url);
   throw err;
 }
 
@@ -1303,8 +1309,10 @@ const GEMINI_ENGINE = {
 };
 const engineList = () => (geminiKeys().length ? [...ENGINES, GEMINI_ENGINE] : ENGINES);
 
+// Les moteurs sont lancés par groupes de 3 en même temps : la première réponse gagne
 async function runEngines(input) {
-  for (const engine of engineList()) {
+  const liste = engineList();
+  const essayer = async engine => {
     try {
       const { data } = await engine.ask(input);
       const text = extractText(data);
@@ -1312,6 +1320,14 @@ async function runEngines(input) {
       return text.trim();
     } catch (error) {
       console.error(`Moteur ${engine.name} en échec :`, error.response?.status || error.message);
+      throw error;
+    }
+  };
+  for (let i = 0; i < liste.length; i += 3) {
+    try {
+      return await Promise.any(liste.slice(i, i + 3).map(essayer));
+    } catch {
+      // groupe suivant
     }
   }
   return null;
@@ -1335,13 +1351,12 @@ async function searchAnswer(messages, maxTokens) {
 
   // 1) Christus
   const prompt = aplatir(messages).slice(-6000);
-  for (const url of CHRISTUS_APIS) {
-    try {
-      return propre(await apiAgent(url, prompt));
-    } catch (error) {
-      console.error('Recherche Christus en échec :', error.response?.status || error.message);
-      errors.push(`Christus ${errReason(error)}`);
-    }
+  try {
+    return propre(await Promise.any(CHRISTUS_APIS.map(url => apiAgent(url, prompt))));
+  } catch (error) {
+    const e = error.errors?.[0] || error;
+    console.error('Recherche Christus en échec :', e.response?.status || e.message);
+    errors.push(`Christus ${errReason(e)}`);
   }
 
   // 2) Gemini avec recherche Google
@@ -1390,7 +1405,7 @@ function liveSystem(user, hint) {
     `Date et heure actuelles à Kinshasa : ${getTime()}.`,
     `Cherche les infos les plus récentes et précise leur date. Si tu n'en as pas, dis-le sans inventer. Réponds dans la langue de l'utilisateur (français par défaut), ton pote décontracté avec quelques emojis, sans markdown, sans liens, sans références du type [1].`,
     hint || '',
-    `Va droit au but, pas de pavé, pas de répétitions.`,
+    `Donne une réponse complète, sans répétitions.`,
     name ? `Prénom de l'utilisateur : ${name}.` : ''
   ].filter(Boolean).join('\n');
 }
@@ -1404,14 +1419,9 @@ function localFallback(question) {
   return `Je t'ai bien reçu 😎 Mon cerveau est un peu chargé, redis-moi ça dans quelques secondes ! 🙏`;
 }
 
-function lengthHint(q) {
-  const t = String(q).toLowerCase();
-  const wantsShort = /en un mot|bref|br[èe]vement|r[ée]sume|court|rapidement|vite fait/.test(t);
-  const wantsLong = /d[ée]tail|explique|d[ée]veloppe|longuement|raconte|histoire|[ée]tapes?|tutoriel|cours|r[ée]dige|[ée]cris[- ]moi|dissertation|lettre|discours|po[eè]me|conseils|comment faire/.test(t);
-  if (wantsShort) return { hint: 'LONGUEUR POUR CE MESSAGE : 1 à 2 lignes maximum.', maxTokens: 300, maxChars: 280 };
-  if (wantsLong) return { hint: 'LONGUEUR POUR CE MESSAGE : il demande du détail, 8 à 12 lignes maximum.', maxTokens: 1100, maxChars: 1600 };
-  if (t.length < 25) return { hint: 'LONGUEUR POUR CE MESSAGE : 1 à 3 lignes maximum.', maxTokens: 350, maxChars: 350 };
-  return { hint: 'LONGUEUR POUR CE MESSAGE : 3 à 6 lignes, va droit au but.', maxTokens: 650, maxChars: 800 };
+// Aucune limite de longueur : Lumin adapte la réponse à la question
+function lengthHint() {
+  return { hint: 'Aucune limite de longueur : réponds aussi longuement que nécessaire, sans rien couper.', maxTokens: 8000, maxChars: Infinity };
 }
 
 async function askAI(senderId, question, user, isAdmin) {
@@ -1660,7 +1670,7 @@ module.exports = {
         lastDesc: same ? entry.desc || '' : ''
       };
       try {
-        const description = limitReply(cleanMarkdown(await media.analyzeImage(imageUrl, question, ctx)), 1500);
+        const description = cleanMarkdown(await media.analyzeImage(imageUrl, question, ctx));
         store.addVision(senderId, question ? `Question : ${question.slice(0, 150)} / Réponse : ${description}` : description);
         store.addHistory(senderId, 'user', `[Image envoyée]${question ? ' ' + question : ''}`);
         if (quiet) return;
@@ -1833,12 +1843,12 @@ module.exports = {
       try {
         const user = store.getUser(senderId);
         const answer = await searchAnswer([
-          { role: 'system', content: liveSystem(user, 'LONGUEUR : 4 à 8 lignes maximum.') },
+          { role: 'system', content: liveSystem(user, 'Aucune limite de longueur : donne toutes les informations utiles.') },
           { role: 'user', content: String(query).slice(0, 500) }
-        ], 800);
+        ], 8000);
         if (!answer) return say('❌ La recherche en direct est indisponible pour le moment 🙏' + (debug && searchAnswer.lastError ? `\n🔧 ${searchAnswer.lastError}` : ''));
 
-        let finalText = limitReply(cleanMarkdown(answer), 1100);
+        let finalText = cleanMarkdown(answer);
         if (debug && searchAnswer.degraded && searchAnswer.lastError) finalText += `\n🔧 ${searchAnswer.lastError}`;
         store.addHistory(senderId, 'user', query);
         store.addHistory(senderId, 'bot', finalText);
